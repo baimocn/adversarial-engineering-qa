@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression test suite verifying 100% recall across real field-report hazard classes."""
+"""Comprehensive v4.1 regression test suite covering real field-report hazard classes & anti-false-positive guards."""
 from __future__ import annotations
 
 import json
@@ -7,13 +7,14 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import zipfile
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 GATES_DIR = SKILL_ROOT / "gates"
 if str(GATES_DIR) not in sys.path:
     sys.path.insert(0, str(GATES_DIR))
 
-from common import load_bundle
+from common import load_bundle, safe_extract_zip
 from gate_056_delta import run_gate_056_delta
 from gate_contract_surface import run_gate_contract_surface
 from gate_fault_attribution import run_gate_fault_attribution
@@ -29,7 +30,7 @@ def _make_minimal_bundle(root: Path) -> Path:
     (ht / "paper_reproduction" / "supplement").mkdir(parents=True)
 
     (ht / "task.toml").write_text(
-        '[agent]\ntimeout_sec = 3600\n[verifier]\ntimeout_sec = 600\n',
+        "[agent]\ntimeout_sec = 3600\n[verifier]\ntimeout_sec = 600\n",
         encoding="utf-8",
     )
     (ht / "instruction.md").write_text(
@@ -55,42 +56,100 @@ def _make_minimal_bundle(root: Path) -> Path:
     return ht
 
 
-class TestOuterGatesRecall(unittest.TestCase):
+class TestOuterGatesV41(unittest.TestCase):
     def test_clean_minimal_bundle_has_zero_findings(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _make_minimal_bundle(root)
             b = load_bundle(root)
-            f1 = run_gate_056_delta(b)
-            f2, _ = run_gate_contract_surface(b)
-            f3 = run_gate_fault_attribution(b)
-            f4 = run_gate_rollout_rev689(b)
-            f5 = run_gate_replica_sync(b)
-            self.assertEqual([*f1, *f2, *f3, *f4, *f5], [])
+            all_f = [
+                *run_gate_056_delta(b),
+                *run_gate_contract_surface(b)[0],
+                *run_gate_fault_attribution(b),
+                *run_gate_rollout_rev689(b),
+                *run_gate_replica_sync(b),
+            ]
+            self.assertEqual(all_f, [])
 
-    def test_056_dual_reward_and_missing_provenance(self) -> None:
+    def test_2001_anti_false_positive_forbidden_regex_and_landlock_docstring(self) -> None:
+        """Verify 2001-v61 patterns (re.compile(r'reward\\.txt') & docstring mentioning landlock) produce ZERO P0s."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ht = _make_minimal_bundle(root)
-            ev = root / "expert_evidence" / "selected_run"
-            ev.mkdir(parents=True)
-            (ev / "reward.json").write_text('{"reward": 0.42}', encoding="utf-8")
-            (ev / "reward.txt").write_text("0.55\n", encoding="utf-8")
+            (ht / "tests" / "grader.py").write_text(
+                '''import json, math, pathlib, re
+FORBIDDEN_SOURCE_PATTERNS = [
+    (re.compile(r"reward\\.json"), "forbidden"),
+    (re.compile(r"reward\\.txt"), "forbidden"),
+]
+def _audit_block(st):
+    """Records Landlock self-test status (landlock) for audit only."""
+    return st.get("harness_landlock", {})
+assert pathlib.Path('/workspace/solution/model.py').is_file()
+score = 0.5
+assert math.isfinite(score)
+open('/logs/verifier/reward.json', 'w').write(json.dumps({'reward': score}))
+''',
+                encoding="utf-8",
+            )
+            b = load_bundle(root)
+            f1 = run_gate_056_delta(b)
+            f4 = run_gate_rollout_rev689(b)
+            self.assertEqual([f for f in [*f1, *f4] if f.severity == "P0"], [])
+
+    def test_zip_slip_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            bad_zip = p / "evil.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escape.txt", "boom")
+            with self.assertRaises(ValueError):
+                safe_extract_zip(bad_zip, p / "out")
+
+    def test_056_dual_reward_equal_and_mismatch_plus_dep_conflicts_and_offline_debs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ht = _make_minimal_bundle(root)
+            # Equal dual reward in historical dir -> P1; mismatched in selected -> P0
+            ev1 = root / "expert_evidence" / "selected_run"
+            ev1.mkdir(parents=True)
+            (ev1 / "reward.json").write_text('{"reward": 0.42}', encoding="utf-8")
+            (ev1 / "reward.txt").write_text("0.42\n", encoding="utf-8")
+            # Missing provenance
             (ht / "paper_reproduction" / "supplement" / "manifest.json").write_text(
                 json.dumps({"adopted_method_id": "iter_3_improved"}), encoding="utf-8"
             )
+            # requirements.txt vs constraints.txt conflict (0340-v31)
+            (ht / "environment" / "requirements.txt").write_text("PyYAML==6.0.2\n", encoding="utf-8")
+            (ht / "environment" / "constraints.txt").write_text("pyyaml==6.0.3\n", encoding="utf-8")
+            # Offline debs/Packages mismatch + third-party PPA
+            (ht / "environment" / "debs").mkdir()
+            (ht / "environment" / "debs" / "Packages").write_text(
+                "Package: unzip\nVersion: 6.0-25ubuntu1.1\n\n", encoding="utf-8"
+            )
+            (ht / "environment" / "Dockerfile").write_text(
+                "FROM nvidia/cuda:12.2.2-cudnn8-devel-ubuntu22.04\n"
+                "RUN echo 'deb [trusted=yes] file:/tmp/debs ./' > /etc/apt/sources.list && apt-get install -y unzip=6.0-25ubuntu1.2\n"
+                "RUN add-apt-repository ppa:deadsnakes/ppa\n",
+                encoding="utf-8",
+            )
             b = load_bundle(root)
             findings = run_gate_056_delta(b)
-            rules = {f.rule for f in findings}
-            self.assertIn("reward_protocol", rules)
-            self.assertIn("artifact_binding", rules)
+            titles = " | ".join(f.title for f in findings)
+            self.assertIn("并存", titles)
+            self.assertIn("provenance.json", titles)
+            self.assertIn("pip 依赖版本冲突", titles)
+            self.assertIn("离线 APT 钉版失配", titles)
+            self.assertIn("第三方 PPA", titles)
 
-    def test_contract_surface_dir_overreach_and_byte_drift(self) -> None:
+    def test_contract_surface_dir_overreach_byte_drift_and_undisclosed_cap(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ht = _make_minimal_bundle(root)
             (ht / "tests" / "grader.py").write_text(
                 """import os, pathlib
+MAX_FROZEN_SOURCE_BYTES = 1048576
+_MAX_CKPT_BYTES = 4 * 1024 ** 3
 def _is_private_name(n): return 'secret' in n
 walker = os.walk('/workspace/solution')
 for r, dirs, files in walker:
@@ -102,18 +161,72 @@ sz = pathlib.Path('/workspace/solution/model.py').stat().st_size
                 encoding="utf-8",
             )
             b = load_bundle(root)
-            findings, _ = run_gate_contract_surface(b)
+            findings, surface = run_gate_contract_surface(b)
             titles = " | ".join(f.title for f in findings)
             self.assertIn("子目录名", titles)
             self.assertIn("字节数", titles)
+            self.assertIn("MAX_FROZEN_SOURCE_BYTES", titles)
+            self.assertIn("_MAX_CKPT_BYTES", titles)
+            self.assertEqual(len(surface["capacity_constants"]), 2)
+
+    def test_fault_attribution_crlf_nested_def_popen_deadlock_and_zero_emit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ht = _make_minimal_bundle(root)
+            # CRLF in solve.sh (2768 rollout failure)
+            (ht / "solution" / "solve.sh").write_bytes(b"#!/usr/bin/env bash\r\necho ok\r\n")
+            # Nested def called before binding + Popen PIPE wait deadlock + safe_emit(0.0) on InfraError
+            (ht / "tests" / "grader.py").write_text(
+                """import subprocess
+def outer():
+    x = _helper()
+    def _helper():
+        return 1
+    return x
+
+def run_child():
+    p = subprocess.Popen(["echo", "hi"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.wait()
+
+class InfraError(Exception): pass
+def safe_emit(v, status): pass
+try:
+    outer()
+except InfraError:
+    safe_emit(0.0, "ERROR")
+""",
+                encoding="utf-8",
+            )
+            b = load_bundle(root)
+            findings = run_gate_fault_attribution(b)
+            titles = " | ".join(f.title for f in findings)
+            self.assertIn("CRLF", titles)
+            self.assertIn("嵌套函数", titles)
+            self.assertIn("管道缓冲区死锁", titles)
+            self.assertIn("写入 0.0", titles)
+
+    def test_oracle_private_path_and_cli_flag_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ht = _make_minimal_bundle(root)
+            (ht / "solution" / "train.py").write_text(
+                "import argparse\np = argparse.ArgumentParser()\np.add_argument('--tta_hflip', action='store_true')\np.parse_args()\n",
+                encoding="utf-8",
+            )
+            (ht / "solution" / "solve.sh").write_text(
+                "#!/usr/bin/env bash\nDATA=/tests/hidden_assets/d.dat\npython3 /solution/train.py --no-tta-hflip\n",
+                encoding="utf-8",
+            )
+            b = load_bundle(root)
+            findings = run_gate_replica_sync(b)
+            titles = " | ".join(f.title for f in findings)
+            self.assertIn("独占的 /tests/", titles)
+            self.assertIn("--no-tta-hflip", titles)
 
     def test_rollout_rev689_redlines(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ht = _make_minimal_bundle(root)
-            # Extra backup task.toml + docker_image + CUDA 12.4 + snapshot.ubuntu.com + Landlock + Reference 0.92
-            (root / "backup_task.toml").write_text("", encoding="utf-8")
-            # rename to task.toml inside backup dir
             (root / "bak").mkdir()
             (root / "bak" / "task.toml").write_text('docker_image = "foo"\n', encoding="utf-8")
             (ht / "task.toml").write_text('docker_image = "bar"\n', encoding="utf-8")

@@ -93,6 +93,94 @@ def _detect_task_root(source_root: Path) -> Path:
     return canonical
 
 
+MAX_ARCHIVE_FILES = 200_000
+MAX_ARCHIVE_BYTES = 55 * 1024**3
+
+
+def safe_extract_zip(zip_path: Path, dest: Path) -> None:
+    """Safely extract a zip archive blocking Zip-Slip, absolute paths, symlinks, and zip bombs."""
+    dest_resolved = dest.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    total_bytes = 0
+    with zipfile.ZipFile(zip_path) as zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_ARCHIVE_FILES:
+            raise ValueError(f"Zip archive exceeds max entry limit ({MAX_ARCHIVE_FILES}): {zip_path}")
+        for info in infos:
+            name = info.filename
+            if "\\" in name:
+                raise ValueError(f"Unsafe backslash in zip member path: {name!r}")
+            rel = Path(name)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"Zip-Slip path traversal blocked: {name!r}")
+            # Reject Unix symlinks (mode 0o120000 stored in upper 16 bits of external_attr)
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == 0o120000:
+                raise ValueError(f"Unsafe symlink inside zip archive blocked: {name!r}")
+            target = (dest_resolved / rel).resolve()
+            if target != dest_resolved and not target.is_relative_to(dest_resolved):
+                raise ValueError(f"Zip-Slip target escape blocked: {name!r}")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            total_bytes += info.file_size
+            if total_bytes > MAX_ARCHIVE_BYTES:
+                raise ValueError(f"Zip unpacked size exceeds limit ({MAX_ARCHIVE_BYTES} bytes): {zip_path}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+
+
+def safe_extract_tar(tar_path: Path, dest: Path) -> None:
+    """Safely extract a tar archive blocking Tar-Slip, symlinks, device nodes, and bombs."""
+    dest_resolved = dest.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    total_bytes = 0
+    file_count = 0
+    with tarfile.open(tar_path) as tf:
+        for member in tf:
+            file_count += 1
+            if file_count > MAX_ARCHIVE_FILES:
+                raise ValueError(f"Tar archive exceeds max entry limit ({MAX_ARCHIVE_FILES}): {tar_path}")
+            if "\\" in member.name:
+                raise ValueError(f"Unsafe backslash in tar member path: {member.name!r}")
+            rel = Path(member.name)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"Tar-Slip path traversal blocked: {member.name!r}")
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"Unsafe symlink/special file inside tar archive blocked: {member.name!r}")
+            target = (dest_resolved / rel).resolve()
+            if target != dest_resolved and not target.is_relative_to(dest_resolved):
+                raise ValueError(f"Tar-Slip target escape blocked: {member.name!r}")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            total_bytes += member.size
+            if total_bytes > MAX_ARCHIVE_BYTES:
+                raise ValueError(f"Tar unpacked size exceeds limit ({MAX_ARCHIVE_BYTES} bytes): {tar_path}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            extracted = tf.extractfile(member)
+            if extracted is not None:
+                with extracted, target.open("wb") as dst:
+                    shutil.copyfileobj(extracted, dst, 1024 * 1024)
+
+
+def strip_python_docstrings_and_comments(text: str) -> str:
+    """Preserve line numbers while blanking out Python triple-quoted strings and # comments."""
+    no_triple = re.sub(
+        r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'',
+        lambda m: "\n" * m.group(0).count("\n"),
+        text,
+    )
+    out_lines: list[str] = []
+    for line in no_triple.splitlines():
+        if line.lstrip().startswith("#"):
+            out_lines.append("")
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines)
+
+
 def load_bundle(input_path: Path, prepared_source_root: Path | None = None) -> TaskBundle:
     input_path = input_path.expanduser().resolve()
     temp_obj: tempfile.TemporaryDirectory[str] | None = None
@@ -104,15 +192,11 @@ def load_bundle(input_path: Path, prepared_source_root: Path | None = None) -> T
     elif zipfile.is_zipfile(input_path):
         temp_obj = tempfile.TemporaryDirectory(prefix="ar_qa_bundle_")
         source_root = Path(temp_obj.name) / "source"
-        source_root.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(input_path) as zf:
-            zf.extractall(source_root)
+        safe_extract_zip(input_path, source_root)
     elif tarfile.is_tarfile(input_path):
         temp_obj = tempfile.TemporaryDirectory(prefix="ar_qa_bundle_")
         source_root = Path(temp_obj.name) / "source"
-        source_root.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(input_path) as tf:
-            tf.extractall(source_root)
+        safe_extract_tar(input_path, source_root)
     else:
         raise ValueError(f"Unsupported bundle input (expected directory, .zip, or .tar*): {input_path}")
 

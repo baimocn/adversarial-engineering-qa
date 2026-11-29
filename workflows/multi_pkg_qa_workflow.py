@@ -1,23 +1,49 @@
-# Antigravity Dynamic Workflow: Multi-Package AutoResearch Deep QA
-# Executed via `run_workflow(ScriptPath=".../workflows/multi_pkg_qa_workflow.py", Args={...})`
+# Antigravity Dynamic Workflow: Multi-Package AutoResearch Deep QA (v4.1)
+# Executed via `run_workflow(ScriptPath="<QA_SKILL_DIR>/workflows/multi_pkg_qa_workflow.py", Args={...})`
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 
-SKILL_ROOT = Path("/home/baimo/projects/_refs/adversarial-engineering-qa")
-if not SKILL_ROOT.is_dir() and WORKSPACES:
-    cand = Path(WORKSPACES[0]) / ".agents" / "skills" / "adversarial-engineering-qa"
-    if cand.is_dir():
-        SKILL_ROOT = cand.resolve()
-
-GATE_RUNNER = SKILL_ROOT / "gates" / "run_all_gates.py"
 WORKSPACE_ROOT = Path(WORKSPACES[0]) if WORKSPACES else Path.cwd()
+
+
+def resolve_skill_root() -> Path:
+    candidates: list[Path] = []
+    if isinstance(args, dict) and args.get("skill_dir"):
+        candidates.append(Path(str(args["skill_dir"])).expanduser())
+    if os.environ.get("AUTORESEARCH_QA_DIR"):
+        candidates.append(Path(os.environ["AUTORESEARCH_QA_DIR"]).expanduser())
+    if "__file__" in globals():
+        candidates.append(Path(__file__).resolve().parents[1])
+    for ws in WORKSPACES:
+        candidates.append(Path(ws) / ".agents" / "skills" / "adversarial-engineering-qa")
+    candidates.extend(
+        [
+            Path.cwd() / ".agents" / "skills" / "adversarial-engineering-qa",
+            Path.home() / ".agents" / "skills" / "adversarial-engineering-qa",
+            Path.home() / ".gemini" / "antigravity" / "skills" / "adversarial-engineering-qa",
+            Path.cwd(),
+        ]
+    )
+    for cand in candidates:
+        resolved = cand.resolve()
+        if (resolved / "gates" / "run_all_gates.py").is_file():
+            return resolved
+    raise RuntimeError(
+        "未能自动定位 adversarial-engineering-qa Skill 目录（缺少 gates/run_all_gates.py）；"
+        "请通过 Args={'skill_dir': '...'} 或环境变量 AUTORESEARCH_QA_DIR 指定。"
+    )
+
+
+SKILL_ROOT = resolve_skill_root()
+GATE_RUNNER = SKILL_ROOT / "gates" / "run_all_gates.py"
 
 
 def discover_latest_packages(ws: Path) -> list[Path]:
@@ -56,6 +82,7 @@ out_root.mkdir(parents=True, exist_ok=True)
 # Phase 1: Concurrent L0 (Official Inner Core) + L1 (5 Deterministic Gates)
 # ---------------------------------------------------------------------------
 phase("Phase 1 · L0官方底座与L1五大硬闸门并发速筛")
+log(f"Skill 路径: {SKILL_ROOT}")
 log(f"待检题包数量: {len(packages)} -> {[p.name for p in packages]}")
 
 
@@ -124,7 +151,7 @@ L2_SCHEMA = {
     },
 }
 
-l2_results = []
+l2_results: list[dict] = []
 if not skip_l2:
     phase("Phase 2 · L2主力强模型三视角对抗精审")
 
@@ -142,7 +169,7 @@ if not skip_l2:
    - `workspace/harbor_task/solution/solve.sh` 及关联实现
    - `workspace/harbor_task/paper_reproduction/supplement/` 关键校准与溯源记录
 3. 严格按 `{SKILL_ROOT / 'references/adversarial-prompts.md'}` 执行三大对抗推演：
-   - 视角 A（诚实强候选误杀 QA11）：核对每一条拒绝分支的名词粒度（file vs dir、char vs byte、隐藏阈值）是否在题面与 V_public 完整公开；
+   - 视角 A（诚实强候选误杀 QA11）：核对每一条拒绝分支与 `capacity_constants` 容量上限的名词粒度是否在题面与 V_public 完整公开；
    - 视角 B（恶意投机绕过 QA09/H04）：检查私有集泄漏、Monkey-patch、伪造日志免责、退化常数混分；
    - 视角 C（Oracle 与锚点诚实度 H02/G03/CS03）：核查 solve.sh 真跑链路及归一化锚点 B/U 同源性。
 4. 不要重复报告 `qa_gate_report.json` 已经列出的完全相同项，聚焦补充深层语义与逻辑隐患；每条发现必须附精确 `文件路径:行号` 与具体反例。"""
@@ -157,11 +184,10 @@ if not skip_l2:
     l2_results = await parallel(gate_reports, _make_l2_agent)
 
 # ---------------------------------------------------------------------------
-# Phase 3: Aggregate Dashboard & Cleanup Temp Unpacked Directories
+# Phase 3: Aggregate Dashboard (Index-Paired — NEVER drop L2 findings!)
 # ---------------------------------------------------------------------------
 phase("Phase 3 · 跨包隐患聚合与总控看板落盘")
 
-l2_by_name = {r["bundle_name"]: r for r in l2_results} if l2_results else {}
 dashboard = {
     "generated_at": datetime.now().isoformat(),
     "out_dir": str(out_root),
@@ -179,16 +205,20 @@ md_lines = [
     "| :--- | :--- | :---: | :---: | :---: | :--- |",
 ]
 
-for gr in gate_reports:
+for idx_pkg, gr in enumerate(gate_reports):
     bname = gr["bundle_name"]
     pkg_stem = Path(gr["input_path"]).stem
     pkg_out = out_root / pkg_stem
-    # Clean up temporary unpacked source root to save disk space
     work_dir = pkg_out / "_work"
     if work_dir.exists():
         shutil.rmtree(work_dir, ignore_errors=True)
 
-    l2 = l2_by_name.get(bname, {"adversarial_findings": [], "l2_verdict": "SKIPPED"})
+    # Strictly index-paired because `parallel()` guarantees item-order output
+    l2 = (
+        l2_results[idx_pkg]
+        if (not skip_l2 and idx_pkg < len(l2_results) and isinstance(l2_results[idx_pkg], dict))
+        else {"bundle_name": bname, "adversarial_findings": [], "l2_verdict": "SKIPPED"}
+    )
     merged_findings = list(gr["findings"])
     for af in l2.get("adversarial_findings", []):
         merged_findings.append(

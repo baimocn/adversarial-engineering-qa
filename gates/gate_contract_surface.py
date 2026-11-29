@@ -1,21 +1,53 @@
 #!/usr/bin/env python3
-"""Gate 2 (Candidate-Visible Contract vs Verifier AST Surface Gate):
-1. Computes candidate-visible files `V_public` from `environment/Dockerfile` COPY/ADD instructions.
-2. Extracts all hard-gate / rejection branches in `tests/*.py` via Python AST.
+"""Gate 2 (Candidate-Visible Contract vs Verifier AST Surface Gate, v4.1):
+1. Parses `environment/.dockerignore` + `environment/Dockerfile` COPY/ADD to compute `V_public` accurately.
+2. Extracts all hard-gate / rejection branches AND numeric capacity limits (`MAX_*_BYTES`, `_MAX_CKPT_BYTES`,
+   `MAX_*_NODES`, `MAX_*_ENTRIES`, etc.) from `tests/*.py` via Python AST.
 3. Deterministically flags high-incidence contract mismatches:
-   - File-vs-Directory scope overreach in `os.walk` (e.g., instruction says "file's name" while grader checks `dirs` too — 0823 F2 pattern).
-   - Character-vs-UTF-8-byte length mismatch (`len(s)` vs `len(s.encode())` / `st_size` — 2001 pattern).
-   - Private file leakage into `environment/Dockerfile` (`tests/`, `solution/`, ground-truth answers).
-4. Exports structured `contract_surface` digest for L2 strong-model adversarial semantic verification.
+   - File-vs-Directory scope overreach in `os.walk` (0823 F2 pattern);
+   - Character-vs-UTF-8-byte length mismatch (2001 pattern);
+   - Undisclosed capacity hard thresholds (0340-v33 pattern);
+   - Private file leakage into `environment/Dockerfile` (respecting `.dockerignore`).
+4. Exports structured `contract_surface` digest for L2 strong-model adversarial verification.
 """
 from __future__ import annotations
 
 import ast
+import fnmatch
 from pathlib import Path
 import re
 from typing import Any
 
 from common import GateFinding, TaskBundle, find_regex_lines
+
+
+def _parse_dockerignore(path: Path) -> list[tuple[bool, str]]:
+    if not path.is_file():
+        return []
+    rules: list[tuple[bool, str]] = []
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        neg = s.startswith("!")
+        pat = s[1:].strip() if neg else s
+        if pat:
+            rules.append((neg, pat.rstrip("/")))
+    return rules
+
+
+def _is_ignored_by_dockerignore(rel_path: str, rules: list[tuple[bool, str]]) -> bool:
+    ignored = False
+    norm = rel_path.strip("./")
+    for neg, pat in rules:
+        if (
+            fnmatch.fnmatch(norm, pat)
+            or fnmatch.fnmatch(norm, f"{pat}/*")
+            or norm == pat
+            or norm.startswith(pat + "/")
+        ):
+            ignored = not neg
+    return ignored
 
 
 def _extract_dockerfile_copies(dockerfile_text: str) -> list[dict[str, Any]]:
@@ -50,12 +82,63 @@ def _extract_dockerfile_copies(dockerfile_text: str) -> list[dict[str, Any]]:
     return copies
 
 
-def _extract_python_rejection_branches(py_path: Path, text: str, rel_path: str) -> list[dict[str, Any]]:
+def _eval_numeric_const(node: ast.AST) -> int | float | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        v = _eval_numeric_const(node.operand)
+        return -v if v is not None else None
+    if isinstance(node, ast.BinOp):
+        lv = _eval_numeric_const(node.left)
+        rv = _eval_numeric_const(node.right)
+        if lv is None or rv is None:
+            return None
+        if isinstance(node.op, ast.Mult):
+            return lv * rv
+        if isinstance(node.op, ast.Pow) and abs(rv) <= 64:
+            return lv**rv
+        if isinstance(node.op, ast.Add):
+            return lv + rv
+        if isinstance(node.op, ast.Sub):
+            return lv - rv
+    return None
+
+
+def _number_disclosed_in_text(val: int | float, text: str) -> bool:
+    """Check whether numeric threshold `val` (or its standard MiB/GiB/MB/GB equivalents) appears in text."""
+    candidates: set[str] = set()
+    if isinstance(val, int) or float(val).is_integer():
+        iv = int(val)
+        candidates.add(str(iv))
+        candidates.add(f"{iv:,}")
+        candidates.add(f"{iv:_}")
+        for unit_bytes, unit_names in [
+            (1024**3, ("gib", "gb")),
+            (1000**3, ("gb",)),
+            (1024**2, ("mib", "mb")),
+            (1000**2, ("mb",)),
+            (1024, ("kib", "kb")),
+        ]:
+            if iv >= unit_bytes and iv % unit_bytes == 0:
+                q = iv // unit_bytes
+                for un in unit_names:
+                    candidates.add(f"{q}{un}")
+                    candidates.add(f"{q} {un}")
+    else:
+        candidates.add(str(val))
+    low = text.lower()
+    return any(c.lower() in low for c in candidates)
+
+
+def _extract_python_rejection_branches_and_limits(
+    text: str, rel_path: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     branches: list[dict[str, Any]] = []
+    cap_consts: list[dict[str, Any]] = []
     try:
         tree = ast.parse(text, filename=rel_path)
     except SyntaxError:
-        return branches
+        return branches, cap_consts
     lines = text.splitlines()
 
     def snippet(lineno: int, end_lineno: int | None) -> str:
@@ -64,10 +147,32 @@ def _extract_python_rejection_branches(py_path: Path, text: str, rel_path: str) 
         hi = min(hi, lo + 8)
         return "\n".join(lines[lo - 1 : hi])
 
+    cap_name_rx = re.compile(
+        r"^_?(?:MAX|MIN)_[A-Z0-9_]*(?:BYTES|SIZE|CHARS|LEN|LENGTH|NODES|ENTRIES|FILES|CKPT|MODEL_BYTES|SOURCE_BYTES)$"
+    )
+
+    for node in tree.body:
+        target_name: str | None = None
+        val_node: ast.AST | None = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            target_name = node.target.id
+            val_node = node.value
+        if target_name and val_node is not None and cap_name_rx.match(target_name):
+            val = _eval_numeric_const(val_node)
+            if val is not None and val > 100:
+                cap_consts.append({"file": rel_path, "line": node.lineno, "name": target_name, "value": val})
+
     for node in ast.walk(tree):
         if isinstance(node, ast.If):
             body_src = snippet(node.lineno, getattr(node, "end_lineno", node.lineno + 5))
-            if re.search(r"-10(?:\.0)?\b|GateFail|HardGate|violation|forbidden|disallowed|reject|illegal", body_src, re.IGNORECASE):
+            if re.search(
+                r"-10(?:\.0)?\b|GateFail|HardGate|violation|forbidden|disallowed|reject|illegal",
+                body_src,
+                re.IGNORECASE,
+            ):
                 cond_src = ast.get_source_segment(text, node.test) or lines[node.lineno - 1].strip()
                 branches.append(
                     {
@@ -87,7 +192,7 @@ def _extract_python_rejection_branches(py_path: Path, text: str, rel_path: str) 
                         "excerpt": snippet(node.lineno, getattr(node, "end_lineno", node.lineno + 10)),
                     }
                 )
-    return branches
+    return branches, cap_consts
 
 
 def run_gate_contract_surface(bundle: TaskBundle) -> tuple[list[GateFinding], dict[str, Any]]:
@@ -95,6 +200,7 @@ def run_gate_contract_surface(bundle: TaskBundle) -> tuple[list[GateFinding], di
     surface: dict[str, Any] = {
         "instruction_path": None,
         "v_public_copies": [],
+        "capacity_constants": [],
         "verifier_rejection_branches": [],
     }
 
@@ -103,9 +209,13 @@ def run_gate_contract_surface(bundle: TaskBundle) -> tuple[list[GateFinding], di
     if inst_path.is_file():
         surface["instruction_path"] = bundle.rel(inst_path)
 
-    # 1. Inspect environment/Dockerfile for V_public and private leakage
+    # 1. Inspect environment/Dockerfile & .dockerignore for V_public and private leakage
     env_df = bundle.task_root / "environment" / "Dockerfile"
     env_df_text = bundle.read_text_safe(env_df) or ""
+    dockerignore_rules = _parse_dockerignore(bundle.task_root / "environment" / ".dockerignore")
+    if not dockerignore_rules:
+        dockerignore_rules = _parse_dockerignore(bundle.task_root / ".dockerignore")
+
     if env_df.is_file() and env_df_text:
         rel_env_df = bundle.rel(env_df)
         copies = _extract_dockerfile_copies(env_df_text)
@@ -113,24 +223,43 @@ def run_gate_contract_surface(bundle: TaskBundle) -> tuple[list[GateFinding], di
         for cp in copies:
             for src in cp["sources"]:
                 norm = src.strip("./")
-                if norm in {"", "."} or norm.startswith("tests") or norm.startswith("solution"):
+                if norm in {"", "."}:
+                    # Valid if environment/ build context doesn't contain tests/solution, OR .dockerignore blocks both
+                    env_has_private = (env_df.parent / "tests").exists() or (env_df.parent / "solution").exists()
+                    ignored_private = _is_ignored_by_dockerignore("tests", dockerignore_rules) and _is_ignored_by_dockerignore(
+                        "solution", dockerignore_rules
+                    )
+                    if env_has_private and not ignored_private:
+                        findings.append(
+                            GateFinding(
+                                gate="G2_contract_surface",
+                                check_id="QA20",
+                                rule="private_boundary",
+                                severity="P0",
+                                title="Agent Dockerfile COPY . 未隔离私有 tests/ 或 solution/",
+                                reason=f"{rel_env_df}:{cp['line']} 执行 `{cp['raw']}` 且构建上下文含私有目录未被 .dockerignore 排除。",
+                                remediation="在 .dockerignore 排除 tests/ 与 solution/，或仅显式 COPY 公开目录。",
+                                evidence=[f"{rel_env_df}:{cp['line']}"],
+                            )
+                        )
+                elif norm.startswith("tests") or norm.startswith("solution"):
                     findings.append(
                         GateFinding(
                             gate="G2_contract_surface",
                             check_id="QA20",
                             rule="private_boundary",
                             severity="P0",
-                            title="Agent 构建镜像疑似拷入私有评测或标准答案目录",
+                            title="Agent 构建镜像显式拷入私有评测或标准答案目录",
                             reason=(
                                 f"{rel_env_df}:{cp['line']} 执行了 `{cp['raw']}`，"
-                                f"源路径 `{src}` 可能将 tests/ 或 solution/ 暴露进候选可见镜像 V_public。"
+                                f"源路径 `{src}` 直接将 tests/ 或 solution/ 暴露进候选可见镜像 V_public。"
                             ),
-                            remediation="在 environment/Dockerfile 中仅精确 COPY 候选允许访问的公开目录，或通过 .dockerignore 严格隔离 tests/ 与 solution/。",
+                            remediation="在 environment/Dockerfile 中仅精确 COPY 候选允许访问的公开目录。",
                             evidence=[f"{rel_env_df}:{cp['line']}"],
                         )
                     )
 
-    # 2. Extract AST rejection surface in tests/ and check deterministic contract drifts
+    # 2. Extract AST rejection surface & capacity constants in tests/
     tests_dir = bundle.task_root / "tests"
     if tests_dir.is_dir():
         inst_lower = inst_text.lower()
@@ -146,10 +275,31 @@ def run_gate_contract_surface(bundle: TaskBundle) -> tuple[list[GateFinding], di
             if not py_txt:
                 continue
             rel_py = bundle.rel(py_file)
-            branches = _extract_python_rejection_branches(py_file, py_txt, rel_py)
+            branches, cap_consts = _extract_python_rejection_branches_and_limits(py_txt, rel_py)
             surface["verifier_rejection_branches"].extend(branches)
+            surface["capacity_constants"].extend(cap_consts)
 
-            # Check 2A: os.walk dirs + files name-guard overreach (0823 F2 real bug class)
+            # Check 2C: Undisclosed numeric capacity limits in tests/ (0340-v33 class)
+            if inst_text:
+                for cc in cap_consts:
+                    if not _number_disclosed_in_text(cc["value"], inst_text):
+                        findings.append(
+                            GateFinding(
+                                gate="G2_contract_surface",
+                                check_id="QA11",
+                                rule="task_contract",
+                                severity="P1",
+                                title=f"评测脚本定义容量硬上限 `{cc['name']}={cc['value']}` 但题面未检出对应披露",
+                                reason=(
+                                    f"{rel_py}:{cc['line']} 定义了容量常量 `{cc['name']} = {cc['value']}`，"
+                                    "但 instruction.md 中未匹配到该数值及其常见 MiB/GiB 等价表示；"
+                                    "若该常量参与候选拒绝（-10），将构成未公开硬上限（QA11，如 0340-v33 被打回案例）。"
+                                ),
+                                remediation="若该阈值参与候选判罚，请在 instruction.md 明确公开该上限及计量口径（或放宽/移除隐藏门槛）。",
+                                evidence=[f"{rel_py}:{cc['line']}", f"{bundle.rel(inst_path)}:1"],
+                            )
+                        )
+
             try:
                 tree = ast.parse(py_txt, filename=rel_py)
             except SyntaxError as exc:
@@ -167,6 +317,7 @@ def run_gate_contract_surface(bundle: TaskBundle) -> tuple[list[GateFinding], di
                 )
                 continue
 
+            # Check 2A: os.walk dirs + files name-guard overreach (0823 F2 real bug class)
             for node in ast.walk(tree):
                 if isinstance(node, ast.For) and isinstance(node.target, ast.Tuple) and len(node.target.elts) == 3:
                     iter_src = ast.get_source_segment(py_txt, node.iter) or ""
@@ -174,21 +325,18 @@ def run_gate_contract_surface(bundle: TaskBundle) -> tuple[list[GateFinding], di
                     dir_var = (ast.get_source_segment(py_txt, node.target.elts[1]) or "").strip()
                     file_var = (ast.get_source_segment(py_txt, node.target.elts[2]) or "").strip()
                     is_walk_tuple = (
-                        "walk" in iter_src
-                        or "walk" in iter_src.lower()
+                        "walk" in iter_src.lower()
                         or ({dir_var.lower(), file_var.lower()} <= {"dirs", "dirnames", "files", "filenames"})
                     )
                     if not (is_walk_tuple and dir_var and file_var and mentions_file_name_only):
                         continue
                     loop_src = ast.get_source_segment(py_txt, node) or ""
-                    # Case 1: combined iteration `dirs + files` or `chain(dirs, files)`
                     combined_hit = bool(
                         re.search(
                             rf"\b{re.escape(dir_var)}\s*\+\s*{re.escape(file_var)}\b|chain\(\s*{re.escape(dir_var)}\s*,\s*{re.escape(file_var)}",
                             loop_src,
                         )
                     )
-                    # Case 2: separate `for name in dirs:` sub-loop applying lexical name rejection (beyond symlink / entry count)
                     subloop_hit_line: int | None = None
                     for sub in ast.walk(node):
                         if sub is node or not isinstance(sub, ast.For):
@@ -201,9 +349,11 @@ def run_gate_contract_surface(bundle: TaskBundle) -> tuple[list[GateFinding], di
                                     body_s = ast.get_source_segment(py_txt, stmt) or ""
                                     if "is_symlink" in cond_s or "entries" in cond_s:
                                         continue
-                                    if re.search(r"name|private|forbid|pattern|regex|match|startswith|endswith", cond_s, re.IGNORECASE) and re.search(
-                                        r"raise\s+\w+|return\s+-10|fail\(", body_s
-                                    ):
+                                    if re.search(
+                                        r"name|private|forbid|pattern|regex|match|startswith|endswith",
+                                        cond_s,
+                                        re.IGNORECASE,
+                                    ) and re.search(r"raise\s+\w+|return\s+-10|fail\(", body_s):
                                         subloop_hit_line = stmt.lineno
                                         break
                     if combined_hit or subloop_hit_line is not None:
@@ -218,7 +368,6 @@ def run_gate_contract_surface(bundle: TaskBundle) -> tuple[list[GateFinding], di
                                 reason=(
                                     f"{rel_py}:{hit_ln} 在目录树遍历 (`{root_var}, {dir_var}, {file_var}`) 中对子目录名 `{dir_var}` "
                                     "执行了词汇/命名拒绝拦截，但 instruction.md 仅声明了对文件名（file's name / filename）的限制，未声明目录名同样受限。"
-                                    "若合法候选创建了含受限词的中间子目录将被误判违规（-10）。"
                                 ),
                                 remediation="二选一保持契约严格对齐：（1）推荐最小改动：在评测脚本中仅对 files 执行词面守卫，对 dirs 仅保留符号链接与条目上限检查；或（2）在 instruction.md 明确写入 file or directory name。",
                                 evidence=[f"{rel_py}:{hit_ln}", f"{bundle.rel(inst_path)}:1"],

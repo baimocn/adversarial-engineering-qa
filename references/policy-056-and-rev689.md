@@ -38,3 +38,18 @@
 14. 终检 1 小时预跑严查 `AgentTimeoutError`，禁止脚本含无意义固定长 `sleep`。
 15. 面向 Solver 的 `instruction.md` 必须迁出属于作者准入责任的 `3σ` 多 seed 校准要求。
 16. Reference 归一化得分必须严格落在 **`[0.15, 0.80]`**。
+
+---
+
+## 三、常见「双标张力区」避坑指南（静态 `0.5.6` vs 内场构建）
+
+1. **磁盘容量声明 vs `task.toml` 禁 `storage_mb`**：
+   - `0.5.6` 静态质检在 `QA15` 中曾以「`task.toml` 与 `instruction.md` 均未声明 Work/Judge 磁盘容量需求」为由打回（如 `0340-v30`、`2001-v60`）；
+   - 而旧预检 `check_package.py` 与内场部分调度器不支持 `task.toml` 启动阶段硬写 `storage_mb`。
+   - **最优合规做法**：在 `instruction.md` 的资源预算段与补充材料资源说明中明确写出 Work/Judge 预计磁盘需求与安全上限（如 `>= 20 GiB` 可用空间），同时核对当前批次 `task.toml` 模板口径，避免在「未声明磁盘」与「非法 `storage_mb`」之间反复拉锯。
+2. **CPU 题（`gpus = 0`）资源段**：
+   - 当某阶段明确为纯 CPU 任务（`gpus = 0`）时，遵循《返修指引 rev 689》不锁死具体核数与内存限额；但若题目本身的科学约束就是受限内存/单核，须在 `instruction.md` 写明科学依据。
+3. **非官方软件源与离线依赖闭包**：
+   - 严禁在 `Dockerfile` 中添加未批准的第三方 PPA（如 `ppa:deadsnakes/ppa`）或使用浮动 `apt-get install <pkg>` 而不钉版本；
+   - 离线化时须确保 `requirements*.txt` 与 `constraints*.txt` 之间不存在同包（大小写/短横线归一化后）异版冲突，且 `Dockerfile` 精确钉版的 `apt` 包在本地 `debs/Packages` 中逐一存在。
+

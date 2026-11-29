@@ -25,7 +25,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from common import GateFinding, TaskBundle, find_regex_lines
+from common import GateFinding, TaskBundle, find_regex_lines, strip_python_docstrings_and_comments
 
 
 def _check_reference_score_band(bundle: TaskBundle) -> list[GateFinding]:
@@ -278,31 +278,42 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                 continue
             rel_f = bundle.rel(f)
 
-            # Linux 5.4 Landlock check
-            ll_hits = [
-                h
-                for h in find_regex_lines(txt, r"landlock_create_ruleset|landlock_add_rule|landlock_restrict_self|\blandlock\b")
-                if not h[1].startswith("#")
-            ]
-            if ll_hits and f.suffix.lower() in {".py", ".sh", ".c", ".cc", ".cpp", ".rs", ".go"}:
-                # Check if graceful ENOSYS fallback is explicitly implemented
-                has_enosys_fallback = bool(re.search(r"ENOSYS|\b38\b", txt))
-                if not has_enosys_fallback:
-                    findings.append(
-                        GateFinding(
-                            gate="G4_rollout_rev689",
-                            check_id="H03",
-                            rule="runtime_failure",
-                            severity="P0",
-                            title="检测到无回退的 Landlock 调用（内场 Linux 5.4 内核必报 ENOSYS 崩溃）",
-                            reason=(
-                                f"{rel_f}:{ll_hits[0][0]} 调用了 Landlock 机制且未见 ENOSYS(38) 降级逻辑；"
-                                "内场沙箱运行在 Linux 5.4 内核（Landlock 需 >=5.13），实跑将直接因 ENOSYS 失败。"
-                            ),
-                            remediation="改用兼容 Linux 5.4 的 `unshare -Ur`（不重挂 procfs）或 `bubblewrap`，或对 ENOSYS 做安全降级。",
-                            evidence=[f"{rel_f}:{ll_hits[0][0]}"],
+            # Linux 5.4 Landlock check: strip Python docstrings/comments and only match actual syscalls/imports,
+            # NOT documentation mentions or audit-only dictionary keys.
+            if f.suffix.lower() in {".py", ".sh", ".c", ".cc", ".cpp", ".rs", ".go"}:
+                scan_txt = strip_python_docstrings_and_comments(txt) if f.suffix.lower() == ".py" else txt
+                ll_hits = [
+                    h
+                    for h in find_regex_lines(
+                        scan_txt,
+                        r"\blandlock_create_ruleset\b|\blandlock_add_rule\b|\blandlock_restrict_self\b|\bimport\s+landlock\b|\bfrom\s+landlock\b|\bsyscall\s*\(\s*(?:444|445|446)\b",
+                    )
+                    if not h[1].startswith("#") and not h[1].startswith("//")
+                ]
+                if ll_hits:
+                    # Check if graceful ENOSYS(38) / audit-only / skipped fallback is implemented in file
+                    has_fallback = bool(
+                        re.search(
+                            r"\bENOSYS\b|errno\s*==\s*38|\baudit_only\b|['\"]skipped['\"]|['\"]unavailable['\"]",
+                            scan_txt,
                         )
                     )
+                    if not has_fallback:
+                        findings.append(
+                            GateFinding(
+                                gate="G4_rollout_rev689",
+                                check_id="H03",
+                                rule="runtime_failure",
+                                severity="P0",
+                                title="检测到无回退的 Landlock 调用（内场 Linux 5.4 内核必报 ENOSYS 崩溃）",
+                                reason=(
+                                    f"{rel_f}:{ll_hits[0][0]} 存在真实 Landlock 系统调用/导入且未见 ENOSYS(38)/audit_only 降级逻辑；"
+                                    "内场沙箱运行在 Linux 5.4 内核（Landlock 需 >=5.13），实跑将直接因 ENOSYS 失败。"
+                                ),
+                                remediation="改用兼容 Linux 5.4 的 `unshare -Ur`（不重挂 procfs）或 `bubblewrap`，或对 ENOSYS(38) 做安全降级并配合可信边界探针。",
+                                evidence=[f"{rel_f}:{ll_hits[0][0]}"],
+                            )
+                        )
 
             # unshare --mount-proc hazard in restricted container
             unshare_hits = [h for h in find_regex_lines(txt, r"\bunshare\b.*--mount-proc") if not h[1].startswith("#")]

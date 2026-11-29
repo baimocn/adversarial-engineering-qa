@@ -14,6 +14,10 @@
         "type": "string",
         "description": "质检报告与总控看板输出目录"
       },
+      "skill_dir": {
+        "type": "string",
+        "description": "可选：显式指定 adversarial-engineering-qa 安装目录（省略时自动探测）"
+      },
       "skip_l2": {
         "type": "boolean",
         "description": "是否仅运行 L0+L1 确定性硬闸门速筛（默认 false，完整运行 L2 强模型对抗精审）"
