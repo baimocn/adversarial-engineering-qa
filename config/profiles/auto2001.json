@@ -1,0 +1,81 @@
+{
+ "schema": "aeqa-profile/3.0",
+ "profile": "auto2001",
+ "task_label": "auto2001（APAVA 脑电 AD 检测 / 参数门）",
+ "detect_markers": {
+  "workspace/harbor_task/tests/trusted_param_count.py": "存在（参数量可信测量）",
+  "workspace/harbor_task/tests/infer_candidate.py": "存在"
+ },
+ "paths": {
+  "task": "workspace/harbor_task",
+  "evaluate_verify": "workspace/harbor_task/tests/evaluate_verify.py",
+  "param_count": "workspace/harbor_task/tests/trusted_param_count.py",
+  "infer_candidate": "workspace/harbor_task/tests/infer_candidate.py",
+  "anchors": "workspace/harbor_task/tests/anchors_provenance.json",
+  "baseline_runs": "optimization_evidence/baseline_runs",
+  "reference_runs": "optimization_evidence/reference_runs"
+ },
+ "applicable_rules": [
+  "canonical_task_toml",
+  "no_expert_docker_image",
+  "single_formal_reward",
+  "hard_gate_minus_10",
+  "trusted_fault_no_score",
+  "oracle_handoff_source_before_training",
+  "g03_role_source_binding_protocol",
+  "dependency_lock",
+  "resource_disk_declared",
+  "resource_instruction_mirrors",
+  "base_image_digest_pinned",
+  "apt_pinned_versions",
+  "trusted_fault_infra_marked",
+  "trusted_startup_failure_infra",
+  "infer_bootstrap_api_supported",
+  "mixed_dtype_argmax_rowwise",
+  "int64_argmax_precision",
+  "historical_reward_consistent",
+  "pipe_drain_no_deadlock"
+ ],
+ "not_applicable_rules": [
+  "public_contract_nonlocal",
+  "public_contract_staged_import",
+  "guard_unchanged_contract",
+  "best_method_restored_starter_adapter",
+  "best_method_allowed_frozen_ast",
+  "best_method_source_binding_synced",
+  "trusted_policy_not_loosened",
+  "offline_deb_manifest_consistent",
+  "parent_env_fault_infra",
+  "snapshot_trusted_io_infra",
+  "nop_reward_authority_declared"
+ ],
+ "not_applicable_reason": {
+  "public_contract_nonlocal": "2001 无 nonlocal 拒绝清单",
+  "public_contract_staged_import": "2001 无 staged import 白名单（用 Landlock 隔离 + 参数量门）",
+  "guard_unchanged_contract": "2001 的 guard 是 Landlock + 冻结面 SHA，不是 contract_guard.py",
+  "best_method_*": "2001 的采用方法在 expert_evidence/best_method/，无 selection/revalidation JSON",
+  "trusted_policy_not_loosened": "2001 无 contract_policy.json",
+  "offline_deb_manifest_consistent": "2001 用 python:3.11-slim bookworm + apt 钉版，无 debs/ 离线目录",
+  "parent_env_fault_infra": "2001 是 EEG 分类题，无 RL 环境（env.reset/step）",
+  "snapshot_trusted_io_infra": "2001 无只读快照复制机制（用 Landlock 隔离 + 参数量门）",
+  "nop_reward_authority_declared": "平台未要求 2001 的 NOP 目录声明唯一权威（0.5.6 不把旧 NOP 作门）"
+ },
+ "checks": {
+  "param_gate": {
+   "limit": 20000000,
+   "trusted_measurement": "trusted_param_count.py",
+   "must_not_classify_trusted_as_candidate": true
+  },
+  "isolation": {
+   "mechanism": "Landlock",
+   "fail_closed": true,
+   "note": "Landlock 不可用时应 fail-closed 无分，不能降级出分"
+  },
+  "infer_api": {
+   "must_use_real_torch_api": true,
+   "forbidden": [
+    "Tensor.is_integral"
+   ]
+  }
+ }
+}

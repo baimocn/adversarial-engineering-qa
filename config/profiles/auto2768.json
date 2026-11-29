@@ -1,0 +1,75 @@
+{
+ "schema": "aeqa-profile/3.0",
+ "profile": "auto2768",
+ "task_label": "auto2768（图学习 / label noise）",
+ "detect_markers": {
+  "tests/contract_policy.json": "存在即为 2768 系",
+  "tests/calibration.json": "存在"
+ },
+ "paths": {
+  "task": "workspace/harbor_task",
+  "grader": "workspace/harbor_task/tests/grader.py",
+  "guard": "workspace/harbor_task/tests/contract_guard.py",
+  "policy": "workspace/harbor_task/tests/contract_policy.json",
+  "calibration": "workspace/harbor_task/tests/calibration.json",
+  "best_method_dir": "expert_evidence/best_method",
+  "selection": "expert_evidence/best_method_selection.json",
+  "revalidation": "expert_evidence/qa16_best_method_revalidation.json"
+ },
+ "applicable_rules": [
+  "canonical_task_toml",
+  "no_expert_docker_image",
+  "single_formal_reward",
+  "hard_gate_minus_10",
+  "trusted_fault_no_score",
+  "public_contract_nonlocal",
+  "public_contract_staged_import",
+  "guard_unchanged_contract",
+  "oracle_handoff_source_before_training",
+  "best_method_restored_starter_adapter",
+  "best_method_allowed_frozen_ast",
+  "best_method_source_binding_synced",
+  "trusted_policy_not_loosened",
+  "g03_role_source_binding",
+  "dependency_lock",
+  "historical_reward_consistent"
+ ],
+ "not_applicable_rules": [
+  "resource_disk_declared",
+  "resource_instruction_mirrors"
+ ],
+ "checks": {
+  "public_contract": {
+   "protocol_json": "environment/public_eval/protocol.json",
+   "required_rejected_constructs": [
+    "nonlocal"
+   ],
+   "staged_whitelist_required": true,
+   "staged_markers": {
+    "instruction": "Staged numerical modules are stricter",
+    "readme": "staged 数值模块"
+   }
+  },
+  "best_method": {
+   "require_scope_flags": false,
+   "frozen_policy": "tests/contract_policy.json"
+  },
+  "oracle": {
+   "assembler_pattern": "bash\\s+\"?\\$\\{ORACLE_SOURCE_DIR\\}/([A-Za-z0-9_.-]+\\.sh)\"?",
+   "submitted_entry": "run.sh",
+   "required_components": [
+    "train.py",
+    "config",
+    "predictor",
+    "run.sh"
+   ]
+  },
+  "reward": {
+   "mechanism": "grader.py 直写（无 reward_file 声明）"
+  }
+ },
+ "not_applicable_reason": {
+  "resource_disk_declared": "2768 是 CPU 题，task.toml 无 [environment] 资源段（平台已 PASS）",
+  "resource_instruction_mirrors": "同上"
+ }
+}

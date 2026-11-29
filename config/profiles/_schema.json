@@ -1,0 +1,12 @@
+{
+  "schema": "aeqa-profile/3.0",
+  "description": "每题一个 profile，声明本题实际存在的结构；gate 据此决定规则适用性（not_applicable 的规则输出 skipped 而非 fail）",
+  "fields": {
+    "profile": "题名（自动/手写）",
+    "detect_markers": "自动识别本 profile 的标记（文件存在性），用于 --auto-profile",
+    "paths": "本题特有路径映射",
+    "applicable_rules": "本题适用的规则 id 列表",
+    "not_applicable_rules": "本题不适用的规则（输出 skipped）",
+    "checks": "本题的结构化事实（供 gate 使用）"
+  }
+}
