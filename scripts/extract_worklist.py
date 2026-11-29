@@ -776,12 +776,25 @@ def build_pack1_contract(fs: PackageFS, part: dict[str, Any]) -> dict[str, Any]:
         else:
             residual_groups[dedup_k]["locations"].append(f"{s['file']}:{s['line']}")
 
+    # 预建 instruction.md 行索引，供 [M] 自动将 Rxx 中的错误码/专属词条与题面原句精准预对齐（消除小模型跨文件检索偷懒）
+    inst_path = part["instruction_path"]
+    inst_text = fs.read_text(inst_path)
+    inst_lines = inst_text.splitlines()
+
     residual_list = []
     for idx, item in enumerate(residual_groups.values(), 1):
         item_out = dict(item)
         item_out.pop("mirror_key", None)
         item_out["id"] = f"R{idx:02d}"
-        # [M] 机械核查该拒绝谓词中的 AST 代码符号与大写错误码是否在 V_public_code 出现过（排除英文报错句子里的普通单词）
+        # 提取最内层 for 循环迭代集合（如 name ∈ dirs vs name ∈ files）
+        iter_target = ""
+        for g_seg in reversed(item_out["guard_chain"].split(" -> ")):
+            if g_seg.startswith("for "):
+                iter_target = g_seg
+                break
+        item_out["innermost_loop"] = iter_target
+
+        # [M] 机械核查该拒绝谓词中的 AST 代码符号与大写错误码是否在 V_public_code 及 instruction.md 出现过
         code_symbols: list[str] = []
         for snippet in (item_out["leaf_guard"], item_out["action"]):
             s_try = snippet[3:].strip() if snippet.startswith("if ") else (snippet[9:-1].strip() if snippet.startswith("else(not:") else snippet)
@@ -792,15 +805,29 @@ def build_pack1_contract(fs: PackageFS, part: dict[str, Any]) -> dict[str, Any]:
                         code_symbols.append(snode.id)
                     elif isinstance(snode, ast.Attribute) and len(snode.attr) >= 4 and snode.attr not in GENERIC_IDENTS:
                         code_symbols.append(snode.attr)
-                    elif isinstance(snode, ast.Constant) and isinstance(snode.value, str) and re.match(r"^[A-Z][A-Z0-9_]{3,}$", snode.value) and snode.value not in GENERIC_IDENTS:
+                    elif isinstance(snode, ast.Constant) and isinstance(snode.value, str) and re.match(r"^[A-Z][A-Z0-9_]{3,}$", snode.value):
                         code_symbols.append(snode.value)
             except SyntaxError:
                 pass
         pub_hits: dict[str, list[str]] = {}
+        inst_hits: list[str] = []
         for t in dict.fromkeys(code_symbols):
-            if t in public_ident_locs:
+            if t not in GENERIC_IDENTS and t in public_ident_locs:
                 pub_hits[t] = public_ident_locs[t]
+            # 在 instruction.md 中定位错误码或专属词条（如 LABEL_LEAK / PREDICTION_MISMATCH）
+            t_clean = t.strip("_")
+            if len(t_clean) >= 5 and t not in GENERIC_IDENTS:
+                for iln, iraw in enumerate(inst_lines, 1):
+                    im = re.search(r"\b" + re.escape(t) + r"\b", iraw, re.IGNORECASE)
+                    if im:
+                        s0 = max(0, im.start() - 80)
+                        s1 = min(len(iraw), im.end() + 200)
+                        win = ("…" if s0 > 0 else "") + iraw[s0:s1].strip() + ("…" if s1 < len(iraw) else "")
+                        hit_str = f"{inst_path}:{iln}: {win}"
+                        if hit_str not in inst_hits and len(inst_hits) < 2:
+                            inst_hits.append(hit_str)
         item_out["v_public_symbol_hits"] = pub_hits
+        item_out["instruction_matched_clauses"] = inst_hits
         item_out["checked_code_symbols"] = list(dict.fromkeys(code_symbols))
         residual_list.append(item_out)
 
@@ -1217,22 +1244,24 @@ def write_markdown_workpacks(out_dir: Path, data: dict[str, Any]) -> None:
         "",
         "## A. 反向核对表（防「超额 / 隐藏限制」：每个 `Rxx` 按 `DT-1B` 逐列核对，严禁跳列）",
         "",
-        "| ID | 位置 | 所在函数 & 辅助函数说明 | 外层控制流与触发谓词 | 拒绝动作 | `[M]` `V_public` 公开符号命中 |",
-        "|---|---|---|---|---|---|",
+        "| ID | 位置 | 所在函数 & 辅助函数说明 | 受检循环对象 & 触发谓词 | 拒绝动作 | `[M]` 题面同词条原句预对齐 | `[M]` `V_public` 公开符号命中 |",
+        "|---|---|---|---|---|---|---|",
     ]
     for r in p1["reverse_rejections_for_review"]:
         locs = ", ".join(f"`{x}`" for x in r["locations"])
         fn_info = f"`{r['func']}`" + (f" ({r['func_doc']})" if r["func_doc"] else "")
         if r["helper_docs"]:
             fn_info += "<br>↳ " + "; ".join(r["helper_docs"])
-        guard_s = r["guard_chain"].replace("|", "\\|")
+        loop_tag = f"**[{r['innermost_loop']}]**<br>" if r.get("innermost_loop") else ""
+        guard_s = loop_tag + "`" + r["guard_chain"].replace("|", "\\|") + "`"
         act_s = r["action"].replace("|", "\\|")
+        icl = "<br>".join(x.replace("|", "\\|") for x in (r.get("instruction_matched_clauses") or [])) or "（未直接命中同名错误码，需人工定位对应段落）"
         vhits = r.get("v_public_symbol_hits") or {}
         vhit_s = (
             "; ".join(f"`{k}`→{','.join(v[:2])}" for k, v in vhits.items())
             if vhits else "**0 命中（公开代码无此符号）**"
         )
-        lines1.append(f"| {r['id']} | {locs} | {fn_info} | `{guard_s}` | `{act_s}` | {vhit_s} |")
+        lines1.append(f"| {r['id']} | {locs} | {fn_info} | {guard_s} | `{act_s}` | {icl} | {vhit_s} |")
 
     lines1 += [
         "",
