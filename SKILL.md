@@ -109,6 +109,8 @@ responsibility  author / platform / coordination
 
 缺 `trigger` 的降级为建议。缺 `evidence` 的不写。
 
+**要交给平台质检（0.5.6）的，字段必须换成内场规范**：`rule`（13 词表之一）+ `code`（`<域>.<缺陷型>`）+ `check_id` + `level` + `blocking` + `evidence`（数组）+ `reason`（trigger 和 impact 折进去）+ `remediation`（结尾写"不需要改什么"）+ `requirement_source`。**映射不上 13 个 rule 的，说明它不是当前标准里的缺陷**——降级为建议。见 [references/内场对齐规范.md](references/内场对齐规范.md)。
+
 **最终只有通过/不通过。** 通过 = 本次静态与已交证据范围内，必需条件已审完且无未满足项；不等于平台实跑通过。审不完写"质检未完成"并说明质检方动作。格式与自检见 [references/06-输出与自检.md](references/06-输出与自检.md)。
 
 ## 脚本的角色

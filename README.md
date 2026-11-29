@@ -29,7 +29,9 @@ references/
   appendix-缺陷速查.md            26 个历史缺陷族（查漏用，不是方法）
 scripts/
   gate30.py                      机械线索扫描（不产结论）
+  check_align.py                 内场对齐校验（格式，不判内容）
 config/profiles/                 各题的适用性声明（可选，扫描用）
+内场对齐规范.md                  要投给平台质检时看这个
 ```
 
 审一个包的产物（写在包外目录）：
