@@ -26,14 +26,32 @@ SOURCES = {"current_standard", "project_continuation"}
 RESPONSIBILITY = {"author", "platform", "coordination"}
 REQUIRED = ["rule", "check_id", "level", "blocking",
             "evidence", "reason", "remediation", "requirement_source"]
-CODE_PREFIX = {"current", "delivery", "historical", "contract", "task_contract",
-               "auto0340", "auto2001", "auto0823", "auto2768", "g03"}
+OFFICIAL_CHECK_IDS = {
+    "G01", "G02", "G03",
+    *(f"QA{i:02d}" for i in range(1, 22)),
+    "H01", "H02", "H03", "H04", "H05",
+    "T01", "T02",
+    *(f"F{i:02d}" for i in range(1, 8)),
+    "CS03", "CS04", "CS05",
+    *(f"A{i:02d}" for i in range(1, 7)),
+    "B-C01", "B-C02", "B-C03", "B-C04",
+    *(f"B-P{i:02d}" for i in range(1, 26)),
+    *(f"B-E{i:02d}" for i in range(1, 10)),
+    "B-GPU", "B-ENV",
+    "B-S01", "B-S02", "B-S03",
+}
+CODE_PREFIX = RULES | {"current", "delivery", "historical", "contract", "g03"}
+TASK_ID_PREFIX_RE = re.compile(r"^(auto|autore)[a-z0-9_-]*\d+$", re.IGNORECASE)
 # 内场合法的定位语法（宽松：能定位即可，不强制行号）
 #   path:12        单行
 #   path:2-10      行范围
 #   path#L12-L17   行范围（GitHub 风格）
 #   path#/a/b/c    JSON Pointer
 ANCHOR = re.compile(r"(:\d+|#L\d+|#/)")
+
+
+def _valid_code_prefix(prefix: str) -> bool:
+    return prefix in CODE_PREFIX or bool(TASK_ID_PREFIX_RE.match(prefix))
 
 
 def check(f):
@@ -43,6 +61,8 @@ def check(f):
             errs.append(f"缺必有字段 {k}")
     if f.get("rule") not in RULES:
         errs.append(f"rule {f.get('rule')!r} 不在 13 词表")
+    if f.get("check_id") not in OFFICIAL_CHECK_IDS:
+        errs.append(f"check_id {f.get('check_id')!r} 不在官方 90 项编号词表内（注意无 CS01/CS02）")
     if f.get("level") not in LEVELS:
         errs.append(f"level {f.get('level')!r} 不在 {{L0,L1,L2,scope}}")
     if f.get("requirement_source") not in SOURCES:
@@ -50,6 +70,8 @@ def check(f):
                     "current_standard / project_continuation")
     if not isinstance(f.get("blocking"), bool):
         errs.append("blocking 必须是布尔值")
+    elif f.get("level") == "L0" and f.get("blocking") is not True:
+        errs.append("level=='L0' 时 blocking 必须为 true")
     ev = f.get("evidence")
     if not isinstance(ev, list):
         errs.append("evidence 必须是数组")
@@ -61,8 +83,8 @@ def check(f):
     # 以下为可选/风格
     code = f.get("code")
     if code is not None:
-        if not (isinstance(code, str) and 2 <= code.count(".") + 1 and code.split(".")[0] in CODE_PREFIX):
-            errs.append(f"code {code!r} 语法不符（<域>.<缺陷型>，域须为 {sorted(CODE_PREFIX)} 之一）")
+        if not (isinstance(code, str) and 2 <= code.count(".") + 1 and _valid_code_prefix(code.split(".")[0])):
+            errs.append(f"code {code!r} 语法不符（<域>.<缺陷型>，域须为 13 rule / current / historical / contract / delivery / g03 / 题号前缀）")
     else:
         warns.append("无 code（0.5.6+ 建议补；32% 样本有）")
     if "responsibility" in f and f["responsibility"] not in RESPONSIBILITY:

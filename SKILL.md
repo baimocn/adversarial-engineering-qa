@@ -1,150 +1,91 @@
 ---
 name: adversarial-engineering-qa
-description: "对 AutoResearch/Harbor 题包做交付前独立质检：判定作者声明是否被代码兑现、同一事实的多处副本是否一致、所有错误路径是否归因到位。产出可复核的 findings（文件:行 + 触发条件 + 影响 + 最小修复 + 责任）与二态结论。只读静态审阅，不执行受检代码。"
+description: "对 AutoResearch/Harbor 题包做交付前独立静态质检（v3.2 双层决策架构）：先用机械切片器导出候选可见集、真实评分链、双向契约谓词、多副本差值与异常归因表，再按二元原子决策树逐项判读，产出可直接投递 0.5.6 内场规范的 findings 与二态结论。只读审阅，绝不执行受检代码。"
+metadata:
+  version: "3.2.0"
 agent_created: true
 ---
 
-# Adversarial Engineering QA
+# Adversarial Engineering QA (v3.2)
 
-审的不是"这个包有没有已知的那些坑"，而是**三件与具体缺陷无关的事**：
+本 skill 将复杂的工程质检拆成**「`[M]` 确定性机械切片 → `[S]` 小模型二元原子决策」**两层，审阅四类与具体历史题目无关的缺陷生成机制：
 
-1. **作者声明了什么？代码兑现了吗？** —— 包里每一句断言（题面、配置、注释、证据、README）都是一个可证命题。
-2. **同一个事实存在几处？它们一致吗？** —— 一处事实存 N 份副本，必然有一份先漂移。
-3. **每一条错误路径归位了吗？** —— 候选违规 / 可信故障 / 平台问题，三分类必须互斥且穷尽。
+1. **声明 ↔ 兑现（含反向「超额」与「口径缝」）** —— 题面/配置承诺的，代码执行了吗？代码拒绝/罚 `-10` 的条件，候选可见契约（`instruction.md + V_public`）披露了吗？
+2. **事实 ↔ 副本** —— 同一依赖版本、正式 reward 落点、路径、预算阈值散落在多处，它们一致吗？
+3. **错误路径 ↔ 归因** —— 每个异常/非零退出/写分分支，故障源准确归位到「候选违规 `-10` / 可信侧故障无分退出 / 平台待验证」了吗？
+4. **历史资产与豁免前置条件** —— 历史归档是否存在未撤销的双 reward 落点或违反前置条件的兼容豁免申请？
 
-新题的新坑一定落在这三条里。**不要按缺陷清单去找**——清单只能防住踩过的坑。
+**不要按历史缺陷清单去套**——清单只能防住踩过的坑；按切片工作单走完原子决策树，新题的新坑也无处遁形。
 
-## 不可让渡的三条
+## 不可让渡的三条铁律
 
-- **只读**：不 import、不执行、不安装受检包的代码，不连它的服务。命令只跑本 skill 自带脚本。
-- **可达性**：没有"具体文件:行 + 触发输入 + 错误链"的，不写成缺陷，写成观察或建议。
-- **不编造**：没读到的位置不填"已审"；读不完就说"质检未完成"，那是 inspection 责任，不是作者缺陷。
+- **只读**：严禁 `import`、执行、安装受检包内任何代码或反序列化权重；仅允许运行本 skill `scripts/` 下的自带只读脚本。
+- **可达性**：没有「具体 `file:line` 原文 + 具体触发输入/状态 + 错误链」的，一律不认定为阻断缺陷。
+- **诚实边界**：没读完核心范围就输出「质检未完成」（质检方责任），绝不编造「已通读」，也绝不把平台实跑项（镜像构建后实际体积、到卡、12h 稳定性）判成作者缺陷。
 
-判定语言见 [references/01-审查原理.md](references/01-审查原理.md)。**先读它，再动手。**
+---
 
-## 流程
+## 标准执行流（五步闭环，专为小模型防呆设计）
 
-### 0. 固定对象 **并写下范围声明**
+### 第 0 步：`[M]` 运行机械切片器，锁定身份并生成 `scope.md`
 
-记录绝对路径、字节数、SHA-256。解包前查越界路径、符号链接、特殊文件。报告写到包外目录。审完重算一次身份——包变了，前面的证据全部作废。
+**在读任何受检文件之前**，先在包外空目录运行 `extract_worklist.py`（直接支持 `.zip` 流式只读或解压目录，几秒内完成，无需手动遍历百兆证据目录）：
 
-**然后先在报告目录写一个 `scope.md`，才能开始读**：
-
-```markdown
-# 范围声明（读之前写）
-审什么方面：<如：题面数字断言 ↔ 代码兑现点>
-要读哪些文件：<具体路径列表>
-明确不读：<列出大目录/二进制/证据目录 + 为什么不在范围>
-预计工作量：<文件数 + 行数>
+```bash
+python3 -I scripts/extract_worklist.py --zip /abs/path/to/pkg.zip --out-dir /abs/path/to/qa_prep
+# 或针对已解压目录：
+python3 -I scripts/extract_worklist.py --root /abs/path/to/pkg_dir --out-dir /abs/path/to/qa_prep
 ```
 
-**这一步是防呆，不是形式主义。** 实测教训：一个执行方被要求"只审题面数字的兑现点"，
-结果去读 309MB 整包的 evidence 目录，跑了 50 分钟没出结果。
+脚本自动生成四份确定性底稿（**只产工作单，不下结论**）：
+- `00-scope-and-map.md`：SHA-256 身份、压缩包越界/软链检查、`V_public_code`（Dockerfile `COPY` 进 Agent 镜像的公开代码集）、`T_trusted`（从 `test.sh` 追踪出的真实评分链，已自动剔除 `qa05_regression.py` 等非评分单测脚本）、`H_history` 体积分布。
+- `01-contract-workpack.md`：已自动豁免 `V_public` 同构代码镜像后的残余拒绝谓词表 `R01..Rnn`、同词干异单位口径对（如 `CHARS` vs `BYTES`）、`T_trusted` 常量表、题面正向断言表 `A01..Amm`。
+- `02-replicas-workpack.md`：同镜像/跨镜像依赖差值、正式 reward 清理检查、历史双 reward 目录 `1e-12` 容差核算与邻近撤销声明索引、资源与超时对照表。
+- `03-attribution-workpack.md`：全部 `except` 分支（预标 `BROAD→PENALTY` 与 `READS_STDOUT` 高危线索）、reward 写入点与 `subprocess` 调用清单。
 
-**先写范围，再读。** 范围外的文件即使看到可疑点也只记"范围外观察"，不深挖。
+随后先读 `00-scope-and-map.md`，在报告目录写下 `scope.md`（明确本次是整包审阅还是指定切面部分审阅、必读文件列表、明确不逐行遍历的大体积归档目录及原因），再进入下一步。
 
-### 1. 建立断言清单（不是文件清单）
+### 第 1 步：`[S]` 双向契约核对（走 `DT-1A` 与 `DT-1B`）
 
-通读范围内 `instruction.md`、`task.toml`、`README`、`environment/Dockerfile`、`tests/`、`solution/`、`expert_evidence/`、`optimization_evidence/` 的相关部分，把**每一句可验证的断言**抄成一行：
+打开 `01-contract-workpack.md`，配合通读 `instruction.md`、`task.toml` 与 `T_trusted` 源码，严格按 [references/08-原子决策树.md](references/08-原子决策树.md) 的 **`DT-1A` / `DT-1B`** 逐项落盘到 `assertions.md`，状态仅限五种：`一致` / `缺兑现点` / `口径不同` / `超额` / `待核`。
 
-```
-断言 | 出处(file:line) | 兑现点(该在哪被强制执行) | 状态
-```
+- **防「口径缝」（`DT-1A`）**：重点检查工作单 B 节标出的同词干多单位常量（如题面承诺字符上限 `CHARS`，代码是否用等值字节 `BYTES` 误卡 UTF-8 中文注释）以及集合/白名单数量是否逐项相等。
+- **防「超额」与防「公开侧漏查误报」（`DT-1B`）**：
+  - `extract_worklist.py` 已把 `tests/` 与 `environment/public_eval/` 同构的拒绝逻辑机械豁免（消除 F1/F3 型系统性误报）。
+  - 对残余每条 `Rxx`，必须依次核对：(1) 是否触发候选 `-10`/拒绝；(2) `instruction.md` 是否已声明且作用对象范围一致（特别留意辅助函数 docstring 写 `"file's name"` 但外层循环是 `for name in dirs` 这类对象扩圈，如 0823 真缺陷 F2）；(3) **`V_public_code` 公开侧代码是否已披露**。只有题面与 `V_public` 均未披露、且合法提交可达时，才判定为 `超额`（`QA11`，`L0`）。
 
-例：题面写"源码体积上限 64KB" → 兑现点是 guard 里的体积判断 → 去看它用 `len(str)` 还是 `os.path.getsize`。**口径不同就是缺陷**，哪怕两个数都是 64KB。
+阅读顺序与覆盖率自检见 [references/02-怎么读一个包.md](references/02-怎么读一个包.md)。
 
-覆盖要能回答"我读了哪些、没读哪些、为什么"。大文件分块读，记录实际读到的行范围。**用摘要代替通读是本 skill 最常见的失败模式。**
+### 第 2 步：`[S]` 多副本与历史资产核对（走 `DT-2` 与 `DT-4`）
 
-**范围与深度的平衡**：范围要小到能读完，深度要够到能下结论。审一个方面（如"只看题面数字的兑现点"）只需要 instruction.md + 相关 guard 文件，不需要读 300MB 包的全部内容——但在这个范围内，每个数字都必须找到兑现点，一个不能跳。部分审阅的结论是"未发现该方面的缺陷"，**不是整包通过**。见 [references/06-输出与自检.md](references/06-输出与自检.md) 的"部分审阅"一节。
+打开 `02-replicas-workpack.md`（需要时可辅以 `python3 -I scripts/gate30.py --root <目录> --auto-profile` 补充机械线索），按 **`DT-2` / `DT-4`** 逐项判定：
 
-断言清单要**落盘**（写进报告目录的 `assertions.md`），不要只在脑子里过一遍——因为第 2 步的副本比对和第 3 步的归因都要回来引用它。格式：
+- **依赖锁**：区分「同镜像内 `requirements` ↔ `constraints` 冲突/未钉死」（必判 `H03` `L0`）与「Agent vs Separate Verifier 跨镜像不同版本」（仅在破坏移交产物反序列化时判缺陷）。
+- **历史双 Reward 落点**：工作单已算出 `abs_diff` 与 `1e-12` 容差布尔值。超容差时回读邻近 `README.md`/`verdict.json`/`result.json`：已明确撤销 `reward.txt` 正式资格且保留原文件未改写分数的判合规留档；未撤销或强申双输出兼容的判 `CS03` `L0`。
+- **G03 记录兼容前置条件**：声称 `historical_calibration_source_gap` 前，核查训练/评测协议是否发生实质变更；协议已变却用「数学等价」代替重跑的判 `G03` 阻断。详见 [references/03-副本比对.md](references/03-副本比对.md) 与 [references/05-历史资产审计.md](references/05-历史资产审计.md)。
 
-```markdown
-| # | 断言 | 出处 | 兑现点 | 状态 |
-|---|---|---|---|---|
-| 1 | 源码 ≤ 1600000 字符 | instruction.md:88 | tests/hard_gate.py:41 `MAX_FROZEN_SOURCE_CHARS` | 待核口径 |
-| 2 | 推理时限 300s | instruction.md:120 | 未找到常量 | **缺兑现点** |
-```
+### 第 3 步：`[S]` 错误路径归因核对（走 `DT-3`）
 
-状态只有五种：
+打开 `03-attribution-workpack.md` 与 `tests/test.sh`，逐个核对异常分支、写分点与退出码：
 
-| 状态 | 含义 | 处置 |
-|---|---|---|
-| `一致` | 题面说的代码做了，口径也相同 | 通过 |
-| `缺兑现点` | 题面声明了，代码里找不到执行点 | **finding** |
-| `口径不同` | 有执行点，但单位/边界/算法与题面不一致 | **finding** |
-| **`超额`** | **代码执行了题面没声明的额外限制**（多一个字段校验、多一个拒绝条件、判定对象比题面写的更宽） | **finding** |
-| `待核` | 需要运行或缺失材料才能判断 | 记录，不阻断 |
+- `try` 块混合可信侧 I/O（私有资产/`env.reset`/`env.step`/磁盘满）与候选解析并统一判 `-10` ⇒ 结构性归因缺陷（`H04` `L0`）。
+- 免责 `infra` 分支读取候选可写流（子进程 `stdout`/`stderr`、候选文件、无父进程背书的 `rc==124`）⇒ 伪造免责后门（`QA06` `L0`）。
+- 罚 `-10` 时先写正式 `reward.json` 后写诊断 ⇒ 假分风险（`H04` `L0`）。详见 [references/04-归因.md](references/04-归因.md)。
 
-**`超额` 是最容易漏的一种。** 它不是"说了没做"，是"做了没说"——代码比题面承诺更严格，于是**按题面完全合法的提交被误罚**。
+### 第 4 步：`[S→M]` 过克制清单与 `DT-5` 定级硬闸门，强校验内场对齐
 
-真实案例（0823，三个实例）：
-- 题面只写 `members × views ≤ 24`，代码额外要求「各成员视图数必须相同」→ 异构成员配置被 −10
-- 题面写 `a file's name`，代码对**目录名**也做私有名判定 → 目录 `anchors/` 触发 −10
-- 题面没提 `provenance.json` 需要 `schema_version`，代码强制 `== 1` → 自行改写 provenance 的候选踩 FORMAT_ERROR
+1. 对照 [references/07-克制.md](references/07-克制.md)（十条不认定）剔除无可达触发链或纯运行预测项。
+2. 对照 [references/08-原子决策树.md](references/08-原子决策树.md) 的 **`DT-5`（G3 阻断定级锁死）**：凡实锤误罚合法提交、放行硬违规、错归因可信故障或同镜像依赖/唯一 reward 违背的，**强制锁定 `blocking: true`（`L0`），严禁降级为建议**。
+3. 按 [references/内场对齐规范.md](references/内场对齐规范.md) 生成 `findings.json`（封闭 13 `rule` + 官方 90 `check_id` + `evidence[]` + `current_standard`/`project_continuation`），并**强制运行格式校验器**：
+   ```bash
+   python3 -I scripts/check_align.py /abs/path/to/findings.json
+   ```
+   确认 `FAIL 0 项` 后，按 [references/06-输出与自检.md](references/06-输出与自检.md) 输出 `assertions.md`、`findings.md`、`report.md`（二态结论：**通过 / 不通过**，部分审阅则写「未发现该方面的缺陷」；审完重核输入包 SHA-256 未变）。
 
-**判据**：把所有 `raise`（尤其带 FORMAT_ERROR / −10 的）列出来，逐个问两层：
+---
 
-1. **题面写过这个条件吗？**
-2. **候选可见的公开代码里写过吗？**（`environment/public_eval/`、`environment/starter/`、题面示例）
+## 参考导航
 
-两层都没有，且题面没有"实现细节由代码决定"的兜底 → `超额`。
-
-**第 2 层最容易漏。** 题包常有两份同名文件：`tests/` 不发给候选，`environment/public_eval/` 随镜像发。
-内容可能只差几行注释。我在这上面连错两次（0823 的两个"缺陷"其实公开侧都写着，
-`submission_contract.py:690` 和 `:26/:277/:402`），三份独立审阅犯了同一个错。
-
-怎么读见 [references/02-怎么读一个包.md](references/02-怎么读一个包.md)。
-
-### 2. 找出所有"同一事实的多副本"
-
-按事实而不是按目录去查。典型多副本：同一版本号出现在 `requirements.txt` / `constraints.txt` / `Dockerfile` / 离线索引；同一分数出现在 `reward.json` / `reward.txt` / `verdict.json` / 历史归档；同一路径出现在 `task.toml` / `test.sh` / 代码常量；同一阈值出现在题面 / 代码 / 注释。
-
-逐个副本取值比对。**不一致时不要急着判谁对**——先确认哪个是当前正式落点，另一个是否已被撤销声明。历史归档里的副本同样要查。见 [references/03-副本比对.md](references/03-副本比对.md)。
-
-### 3. 穷尽错误路径的归因
-
-把包里所有可能产生"失败结果"的位置列全：每个 `except`、每个 `return` 非零、每个 `sys.exit`、每个写 reward 的地方、每个 subprocess 调用的返回码判断。然后逐个问：
-
-- 这条路径上，**故障源在谁那边**？候选提交的内容 / 可信侧（评分器、数据、依赖、平台）/ 无法判定？
-- 归到候选的，**证据是否只来自候选可写的字节**？（stdout、候选产出的文件都不算可信证据）
-- 归到可信的，**有没有非零退出 + 不写正式分**？还是被写成了 `-10` 或 `0`？
-
-粗条件（`except Exception` 一律 `-10`、`ok == False` 一律 infra）是**结构性缺陷**，即使当前没有触发也算——因为它是可达分支的确定归因错误。详见 [references/04-归因.md](references/04-归因.md)。
-
-### 4. 历史资产与豁免前置条件
-
-`expert_evidence/`、`optimization_evidence/`、历史 trial、历史 run 记录都是审计对象。当前代码干净不等于档案干净。
-
-申请"记录兼容"前，**先自检前置条件**：声称"协议未变"的，代码 diff 里有没有装载/训练协议变化？声称"历史输出一致"的，两份输出在容差内真的一致吗？前置条件不成立时申请会被反用。见 [references/05-历史资产审计.md](references/05-历史资产审计.md)。
-
-### 5. 出结论
-
-**先过一遍克制清单**：[references/07-克制.md](references/07-克制.md) 列了十条"什么时候不认定"。误报的代价高于漏报——它让作者去修本来正确的东西，修的过程引入新缺陷。历史上一次校准里，机械规则对 4 个平台已 PASS 的包报了 11 个 FAIL，查下来全是规则自己错。
-
-每条 finding 必须五件齐全：
-
-```
-rule        当前标准里的规则名
-evidence    文件:行 + 原文片段（不要转述）
-trigger     具体输入/状态，说明这条路径真的会走到
-impact      对合法提交或分数的影响
-remediation 最小改动（改哪一行、改成什么）
-responsibility  author / platform / coordination
-```
-
-缺 `trigger` 的降级为建议。缺 `evidence` 的不写。
-
-**要交给平台质检（0.5.6）的，字段必须换成内场规范**：`rule`（13 词表之一）+ `code`（`<域>.<缺陷型>`）+ `check_id` + `level` + `blocking` + `evidence`（数组）+ `reason`（trigger 和 impact 折进去）+ `remediation`（结尾写"不需要改什么"）+ `requirement_source`。**映射不上 13 个 rule 的，说明它不是当前标准里的缺陷**——降级为建议。见 [references/内场对齐规范.md](references/内场对齐规范.md)。
-
-**最终只有通过/不通过。** 通过 = 本次静态与已交证据范围内，必需条件已审完且无未满足项；不等于平台实跑通过。审不完写"质检未完成"并说明质检方动作。格式与自检见 [references/06-输出与自检.md](references/06-输出与自检.md)。
-
-## 脚本的角色
-
-`scripts/gate30.py` 只做**机械线索扫描**（正则/AST 层面的可疑点），输出"待人工判定"的线索，**它不下结论**。
-
-脚本报的每一条都必须回到源码确认；脚本没报的，不代表没有问题。**判断永远在审阅者这里。**
-
-## 附录
-
-[references/appendix-缺陷速查.md](references/appendix-缺陷速查.md) 是 25 份真实报告沉淀的缺陷族速查表。**它是查漏用的，不是审阅方法。** 先按上面三步审完，再用它对照有没有漏掉同类。
+- **实操必读**：[references/08-原子决策树.md](references/08-原子决策树.md)、[references/内场对齐规范.md](references/内场对齐规范.md)、[references/07-克制.md](references/07-克制.md)
+- **原理深读**：[references/01-审查原理.md](references/01-审查原理.md)、[references/02-怎么读一个包.md](references/02-怎么读一个包.md)、[references/03-副本比对.md](references/03-副本比对.md)、[references/04-归因.md](references/04-归因.md)、[references/05-历史资产审计.md](references/05-历史资产审计.md)、[references/06-输出与自检.md](references/06-输出与自检.md)
+- **事后查漏（非审阅方法）**：[references/appendix-缺陷速查.md](references/appendix-缺陷速查.md)
