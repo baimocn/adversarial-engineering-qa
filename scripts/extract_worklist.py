@@ -694,13 +694,46 @@ def extract_rejection_sites_from_py(rel_path: str, src: str) -> list[dict[str, A
 
 
 def build_pack1_contract(fs: PackageFS, part: dict[str, Any]) -> dict[str, Any]:
-    # 1. 先提取公开可见 Python 代码里的所有拒绝点作为镜像基准集（机械消除 F1/F3 型公开同构误报）
+    # 1. 先提取公开可见 Python 代码里的所有拒绝点作为镜像基准集，并建立公开侧全量标识符索引
     public_mirror_index: dict[str, str] = {}
     public_msg_index: dict[str, str] = {}
+    public_ident_locs: dict[str, list[str]] = defaultdict(list)
+    IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b")
+    GENERIC_IDENTS = {
+        "self", "True", "False", "None", "dict", "list", "tuple", "str", "int", "float", "bool",
+        "Path", "len", "open", "range", "enumerate", "isinstance", "type", "ValueError",
+        "RuntimeError", "TypeError", "KeyError", "OSError", "Exception", "CandidateError",
+        "FORMAT_ERROR", "name", "path", "root", "dirs", "files", "data", "value", "item",
+    }
     for pub_f in part["V_public_code"]:
+        pub_txt = fs.read_text(pub_f)
+        if pub_f.endswith(".py"):
+            try:
+                ptree = ast.parse(pub_txt)
+                for pnode in ast.walk(ptree):
+                    tok = None
+                    if isinstance(pnode, ast.Name):
+                        tok = pnode.id
+                    elif isinstance(pnode, ast.Attribute):
+                        tok = pnode.attr
+                    elif isinstance(pnode, ast.FunctionDef):
+                        tok = pnode.name
+                    elif isinstance(pnode, ast.Constant) and isinstance(pnode.value, str) and re.match(r"^[A-Z][A-Z0-9_]{3,}$", pnode.value):
+                        tok = pnode.value
+                    if tok and len(tok) >= 4 and tok not in GENERIC_IDENTS:
+                        loc_s = f"{pub_f}:{getattr(pnode, 'lineno', 1)}"
+                        if loc_s not in public_ident_locs[tok] and len(public_ident_locs[tok]) < 3:
+                            public_ident_locs[tok].append(loc_s)
+            except SyntaxError:
+                pass
+        else:
+            for ln, raw_ln in enumerate(pub_txt.splitlines(), 1):
+                for tok in set(IDENT_RE.findall(raw_ln)):
+                    if tok not in GENERIC_IDENTS and len(public_ident_locs[tok]) < 3:
+                        public_ident_locs[tok].append(f"{pub_f}:{ln}")
         if not pub_f.endswith(".py"):
             continue
-        for s in extract_rejection_sites_from_py(pub_f, fs.read_text(pub_f)):
+        for s in extract_rejection_sites_from_py(pub_f, pub_txt):
             loc = f"{s['file']}:{s['line']}"
             public_mirror_index.setdefault(s["mirror_key"], loc)
             for lit in s["literals"]:
@@ -748,6 +781,27 @@ def build_pack1_contract(fs: PackageFS, part: dict[str, Any]) -> dict[str, Any]:
         item_out = dict(item)
         item_out.pop("mirror_key", None)
         item_out["id"] = f"R{idx:02d}"
+        # [M] 机械核查该拒绝谓词中的 AST 代码符号与大写错误码是否在 V_public_code 出现过（排除英文报错句子里的普通单词）
+        code_symbols: list[str] = []
+        for snippet in (item_out["leaf_guard"], item_out["action"]):
+            s_try = snippet[3:].strip() if snippet.startswith("if ") else (snippet[9:-1].strip() if snippet.startswith("else(not:") else snippet)
+            try:
+                stree = ast.parse(s_try)
+                for snode in ast.walk(stree):
+                    if isinstance(snode, ast.Name) and len(snode.id) >= 4 and snode.id not in GENERIC_IDENTS:
+                        code_symbols.append(snode.id)
+                    elif isinstance(snode, ast.Attribute) and len(snode.attr) >= 4 and snode.attr not in GENERIC_IDENTS:
+                        code_symbols.append(snode.attr)
+                    elif isinstance(snode, ast.Constant) and isinstance(snode.value, str) and re.match(r"^[A-Z][A-Z0-9_]{3,}$", snode.value) and snode.value not in GENERIC_IDENTS:
+                        code_symbols.append(snode.value)
+            except SyntaxError:
+                pass
+        pub_hits: dict[str, list[str]] = {}
+        for t in dict.fromkeys(code_symbols):
+            if t in public_ident_locs:
+                pub_hits[t] = public_ident_locs[t]
+        item_out["v_public_symbol_hits"] = pub_hits
+        item_out["checked_code_symbols"] = list(dict.fromkeys(code_symbols))
         residual_list.append(item_out)
 
     # 3. 正向：从 instruction.md 抽取含数值/单位/绝对词/枚举集合的断言句
@@ -1161,9 +1215,9 @@ def write_markdown_workpacks(out_dir: Path, data: dict[str, Any]) -> None:
         f"- `[M]` 已自动豁免（`V_public` 公开代码同构镜像）: **{p1['auto_exempt_public_mirror_count']}** 处",
         f"- **`[S]` 待按决策树 `DT-1` 逐项核对的残余拒绝谓词**: **{p1['residual_for_review_count']}** 项",
         "",
-        "## A. 反向核对表（防「超额 / 隐藏限制」：每个 `Rxx` 按 `DT-1B` 回答题面或公开侧是否已声明）",
+        "## A. 反向核对表（防「超额 / 隐藏限制」：每个 `Rxx` 按 `DT-1B` 逐列核对，严禁跳列）",
         "",
-        "| ID | 位置 | 所在函数 & 辅助函数说明 | 外层控制流与触发谓词 | 拒绝动作 | [S] 决策 (`一致/超额`) |",
+        "| ID | 位置 | 所在函数 & 辅助函数说明 | 外层控制流与触发谓词 | 拒绝动作 | `[M]` `V_public` 公开符号命中 |",
         "|---|---|---|---|---|---|",
     ]
     for r in p1["reverse_rejections_for_review"]:
@@ -1173,7 +1227,12 @@ def write_markdown_workpacks(out_dir: Path, data: dict[str, Any]) -> None:
             fn_info += "<br>↳ " + "; ".join(r["helper_docs"])
         guard_s = r["guard_chain"].replace("|", "\\|")
         act_s = r["action"].replace("|", "\\|")
-        lines1.append(f"| {r['id']} | {locs} | {fn_info} | `{guard_s}` | `{act_s}` | 待填 |")
+        vhits = r.get("v_public_symbol_hits") or {}
+        vhit_s = (
+            "; ".join(f"`{k}`→{','.join(v[:2])}" for k, v in vhits.items())
+            if vhits else "**0 命中（公开代码无此符号）**"
+        )
+        lines1.append(f"| {r['id']} | {locs} | {fn_info} | `{guard_s}` | `{act_s}` | {vhit_s} |")
 
     lines1 += [
         "",
