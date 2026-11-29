@@ -223,24 +223,66 @@ except InfraError:
             self.assertIn("独占的 /tests/", titles)
             self.assertIn("--no-tta-hflip", titles)
 
-    def test_rollout_rev689_redlines(self) -> None:
+    def test_v42_semantic_tiering_and_official_codes(self) -> None:
+        """Verify all 11 v4.2 semantic alignments against official platform docs."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ht = _make_minimal_bundle(root)
+            # 1. CUDA 11.8 & 12.4 must BOTH be P1 (not P0), Compose & secret mount must be P1,
+            #    arm64 & snapshot.ubuntu.com & DinD & naked unshare -m must be P0, B-C01/B-C02 exact IDs!
             (root / "bak").mkdir()
             (root / "bak" / "task.toml").write_text('docker_image = "foo"\n', encoding="utf-8")
-            (ht / "task.toml").write_text('docker_image = "bar"\n', encoding="utf-8")
-            (ht / "environment" / "Dockerfile").write_text(
-                "FROM nvidia/cuda:12.4.1-devel-ubuntu22.04\nRUN --mount=type=secret,id=s sed -i 's/archive/snapshot.ubuntu.com/' /etc/apt/sources.list\n",
+            (ht / "task.toml").write_text(
+                'docker_image = "bar"\n[agent]\ngpus = 1\ngpu_types = ["A100"]\n',
                 encoding="utf-8",
             )
-            (ht / "tests" / "sandbox.py").write_text("def lock(): landlock_create_ruleset()\n", encoding="utf-8")
-            (ht / "paper_reproduction" / "supplement" / "cal.json").write_text(
-                '{"reference_normalized_score": 0.92}', encoding="utf-8"
+            (ht / "docker-compose.yml").write_text("version: '3'\n", encoding="utf-8")
+            (ht / "environment" / "Dockerfile").write_text(
+                "FROM --platform=linux/arm64 nvidia/cuda:11.8.0-devel-ubuntu22.04\n"
+                "RUN --mount=type=secret,id=s sed -i 's/archive/snapshot.ubuntu.com/' /etc/apt/sources.list\n"
+                "RUN pip install -i https://pypi.tuna.tsinghua.edu.cn/simple pkg && npm install foo\n"
+                "RUN echo 'deb [trusted=yes] file:/tmp/debs ./' > /etc/apt/sources.list\n",
+                encoding="utf-8",
             )
+            (ht / "tests" / "sandbox.py").write_text(
+                "import os, subprocess\n"
+                "def lock(): landlock_create_ruleset()\n"
+                "subprocess.run(['unshare', '-m', 'true'])\n"
+                "s = '/var/run/docker.sock'\n",
+                encoding="utf-8",
+            )
+            # Git LFS pointer masquerading as weight file (Case 3 -> P0)
+            (ht / "environment" / "weights.safetensors").write_text(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 12345\n",
+                encoding="utf-8",
+            )
+            (ht / "paper_reproduction" / "supplement" / "manifest.json").write_text(
+                json.dumps({"adopted_method_id": "v2_opt", "reference_normalized_score": 0.92}),
+                encoding="utf-8",
+            )
+
             b = load_bundle(root)
-            findings = run_gate_rollout_rev689(b)
-            self.assertGreaterEqual(len(findings), 6)
+            f1 = run_gate_056_delta(b)
+            f4 = run_gate_rollout_rev689(b)
+            by_title = {f.title: f for f in [*f1, *f4]}
+
+            # Exact P0 checks
+            self.assertTrue(any(f.check_id == "B-C01" and f.severity == "P0" for f in f4))
+            self.assertTrue(any(f.check_id == "B-C02" and f.severity == "P0" for f in f4))
+            self.assertTrue(any(f.check_id == "B-C04" and f.severity == "P0" for f in f1))  # npm without bnpm
+            self.assertTrue(any(f.check_id == "QA21" and f.severity == "P0" for f in f1))   # provenance != B-C01
+            self.assertTrue(any("Git LFS" in t and f.severity == "P0" for t, f in by_title.items()))
+            self.assertTrue(any("linux/amd64" in t and f.severity == "P0" for t, f in by_title.items()))
+            self.assertTrue(any("Docker Socket" in t and f.severity == "P0" for t, f in by_title.items()))
+            self.assertTrue(any("未配合 -U/-Ur" in t and f.severity == "P0" for t, f in by_title.items()))
+
+            # Exact P1 (NOT P0!) checks
+            self.assertTrue(any("CUDA 版本 (11.8)" in t and f.severity == "P1" for t, f in by_title.items()))
+            self.assertTrue(any("Compose" in t and f.severity == "P1" for t, f in by_title.items()))
+            self.assertTrue(any("--mount=type=secret" in t and f.severity == "P1" for t, f in by_title.items()))
+            self.assertTrue(any("关闭签名" in t and f.severity == "P1" for t, f in by_title.items()))
+            self.assertTrue(any("非官方镜像源" in t and f.severity == "P1" for t, f in by_title.items()))
+            self.assertTrue(any("gpu_types" in t and f.severity == "P1" for t, f in by_title.items()))
 
 
 if __name__ == "__main__":

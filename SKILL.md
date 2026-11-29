@@ -14,11 +14,11 @@ description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检�
 ## 核心架构铁律
 
 1. **官方底座内层零漏报（L0）**：零篡改内嵌并自动调起官方 `vendor/official/unified_qa_v0.5.0/scripts/audit_current.py`（含 `engineering_review`、`delivery_contract_review`、`harbor_review`、`docker_paths`）与 `package_precheck_v1.2.1/check_package.py`（自动过滤已被 `rev 689` 废止的旧 `3.10` 字段噪音）。
-2. **五大确定性外置硬闸门（L1，安全防 Zip-Slip 解压）**：基于飞书最新政策与 38+ 份真实打回报告（165 条去重根因）固化为纯 Python/AST 扫描器（`gates/run_all_gates.py`）：
-   - `G1_056_delta`：全包双 reward 文件并存及 `1e-12` 唯一性、正式脚本真实写操作双写禁令（不误杀防作弊正则列表）、`historical_calibration_source_gap` 豁免反噬、非 `paper_faithful` 方法 `provenance.json` 绑定、`requirements*.txt` vs `constraints*.txt` PEP-503 依赖冲突、离线 `debs/Packages` 与 `apt-get install pkg=ver` 精确对账、第三方 PPA / `chmod 777` / `curl|sh` / 密钥凭据扫描；
+2. **五大确定性外置硬闸门（L1，严格对齐官方原文语义与 `P0` 硬阻断 / `P1` 风险预警分层）**：
+   - `G1_056_delta`：全包双 reward 文件区分活跃目录（`P0`）与历史归档（`P1`）、正式脚本真实写操作双写禁令、`historical_calibration_source_gap` 预警、非 `paper_faithful` 方法 `provenance.json`（`QA21`）、`requirements*.txt` vs `constraints*.txt` 冲突（`B-P15`）、离线 `debs/Packages` 对账（`B-P14`）、`B-C03` 第三方 PPA/非官方镜像源、`B-C04` npm 强制 `bnpm.byted.org`、`B-P02` 禁止 `trusted=yes`/关签名绕过、Case 3 Git LFS 空壳指针阻断、明文密钥扫描；
    - `G2_contract_surface`：解析 `.dockerignore` + `environment/Dockerfile` 候选可见面 `V_public`、`tests/` AST 拒绝分支与 `MAX_*_BYTES` / `_MAX_CKPT_BYTES` 容量上限提取并对照题面、文件名 vs 目录名守卫扩圈、字符 vs UTF-8 字节口径缝；
-   - `G3_fault_attribution`：`.sh` 脚本 Windows CRLF（`\r\n`）阻断、Python 嵌套 `def` 定义晚于调用（`UnboundLocalError`）、`Popen(PIPE)+wait()` 管道死锁、宽泛 `except` 误判 `-10`、可信异常分支写 `0.0`、候选可控 `stdout` 伪造免责、非有限浮点数防护；
-   - `G4_rollout_rev689`：《返修指引 rev 689》全部 16 条红线（全包唯一 `task.toml`、禁 `docker_image`/Compose/BuildKit secret/`snapshot.ubuntu.com`、构建期禁探测 GPU、`Linux 5.4` 内核禁无回退 Landlock 与 `unshare --mount-proc`、CUDA `<= 12.2`、CPU 题 `gpus=0` 资源锁、>=60s 固定 `sleep` 超时、题面迁出作者侧 `3σ` 要求、Reference `[0.15, 0.80]`、单文件 `<= 5 GiB`）；
+   - `G3_fault_attribution`：`.sh` 脚本 Windows CRLF（`tests/`/`solution/` 为 `P0`，`starter/` 为 `P1`）、Python 嵌套 `def` 定义晚于调用、`Popen(PIPE)+wait()` 管道死锁、宽泛 `except` 误判 `-10`、可信异常分支写 `0.0`、候选可控 `stdout` 伪造免责、非有限浮点数防护；
+   - `G4_rollout_rev689`：严格区分**内场 `P0` 硬阻断**（`B-C01` 唯一 `task.toml`、`B-C02` 禁 `docker_image`、禁 `snapshot.ubuntu.com`、禁非 `linux/amd64`、禁 `/var/run/docker.sock` DinD、无回退 Landlock / 裸 `unshare -m/-p/-n` / `--mount-proc`、`G03` Reference `[0.15, 0.80]`、`>50 GiB`）与 **`P1` 兼容性/评审预警**（任何 `CUDA != 12.2` 及非 `cu122` 轮子、Docker Compose 单独评审、BuildKit secret 提前申报、`snapshot.debian.org`、构建上下文单文件 `>5 GiB`、非 `/workspace` 含 `/tmp` 写入风险、`gpu_types` 缺失 `H20`、CPU 阶段锁核数内存、1h 长 `sleep`、题面 `3σ`）；
    - `G5_replica_sync`：Oracle 入口禁引用 `/tests/` 或 `hidden_*`、Oracle `solve.sh` CLI `--flag` 与 `solution/*.py` `argparse` 拼写对齐、跨 `task.toml`/`instruction.md`/`tests/`/`solution/` 多副本路径同步。
 3. **主力强模型对抗精审（L2 · 严禁弱小模型）**：跨文档语义契约比对必须由主力强模型（`inherit` / `pro`，**禁止路由给 `flash_lite`**）读取 L1 生成的 `contract_surface.json` 与原文执行三视角推演（详见 `references/adversarial-prompts.md`）。
 
