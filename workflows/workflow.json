@@ -1,0 +1,23 @@
+{
+  "name": "multi-pkg-autoresearch-qa",
+  "description": "多题包并行执行 L0 官方内层 + L1 五大确定性闸门 + L2 主力强模型对抗精审，聚合生成总控看板。",
+  "entry": "multi_pkg_qa_workflow.py",
+  "args": {
+    "type": "object",
+    "properties": {
+      "packages": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "待质检的题包 .zip 或目录路径列表（为空时自动扫描工作区 submissions/ 下各题最新 zip）"
+      },
+      "out_dir": {
+        "type": "string",
+        "description": "质检报告与总控看板输出目录"
+      },
+      "skip_l2": {
+        "type": "boolean",
+        "description": "是否仅运行 L0+L1 确定性硬闸门速筛（默认 false，完整运行 L2 强模型对抗精审）"
+      }
+    }
+  }
+}

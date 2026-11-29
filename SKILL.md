@@ -1,92 +1,74 @@
 ---
 name: adversarial-engineering-qa
-description: "对 AutoResearch/Harbor 题包做交付前独立静态质检（v3.2 双层决策架构）：先用机械切片器导出候选可见集、真实评分链、双向契约谓词、多副本差值与异常归因表，再按二元原子决策树逐项判读，产出可直接投递 0.5.6 内场规范的 findings 与二态结论。只读审阅，绝不执行受检代码。"
-metadata:
-  version: "3.2.0"
-agent_created: true
+description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检与多包编排 Skill（v4.0 从零重构版）。以平台官方质检脚本为内层底座，外置 0.5.6 增量严审、契约表面双向差分、四分支故障归因、《返修指引 rev 689》16 条构建与 Linux 5.4 终检五大确定性硬闸门，并内嵌单包自愈 Loop 与多题包并行 Workflows（强制使用主力强模型执行语义对抗，严禁小模型敷衍）。
 ---
 
-# Adversarial Engineering QA (v3.2)
+# AutoResearch 交付前深度质检与多题包编排（v4.0）
 
-本 skill 将复杂的工程质检拆成**「`[M]` 确定性机械切片 → `[S]` 小模型二元原子决策」**两层，审阅四类与具体历史题目无关的缺陷生成机制：
+本 Skill 专用于**题包尚未提交至平台前的本地攻防自检**（已提交题包的飞书盯盘告警与四步返修重传请协同使用 `autoresearch-loop` 返修 Skill）。
 
-1. **声明 ↔ 兑现（含反向「超额」与「口径缝」）** —— 题面/配置承诺的，代码执行了吗？代码拒绝/罚 `-10` 的条件，候选可见契约（`instruction.md + V_public`）披露了吗？
-2. **事实 ↔ 副本** —— 同一依赖版本、正式 reward 落点、路径、预算阈值散落在多处，它们一致吗？
-3. **错误路径 ↔ 归因** —— 每个异常/非零退出/写分分支，故障源准确归位到「候选违规 `-10` / 可信侧故障无分退出 / 平台待验证」了吗？
-4. **历史资产与豁免前置条件** —— 历史归档是否存在未撤销的双 reward 落点或违反前置条件的兼容豁免申请？
+## 核心架构铁律
 
-**不要按历史缺陷清单去套**——清单只能防住踩过的坑；按切片工作单走完原子决策树，新题的新坑也无处遁形。
-
-## 不可让渡的三条铁律
-
-- **只读**：严禁 `import`、执行、安装受检包内任何代码或反序列化权重；仅允许运行本 skill `scripts/` 下的自带只读脚本。
-- **可达性**：没有「具体 `file:line` 原文 + 具体触发输入/状态 + 错误链」的，一律不认定为阻断缺陷。
-- **诚实边界**：没读完核心范围就输出「质检未完成」（质检方责任），绝不编造「已通读」，也绝不把平台实跑项（镜像构建后实际体积、到卡、12h 稳定性）判成作者缺陷。
+1. **官方底座内层零漏报（L0）**：零篡改内嵌并自动调起官方 `vendor/official/unified_qa_v0.5.0/scripts/audit_current.py`（含 `engineering_review`、`delivery_contract_review`、`harbor_review`、`docker_paths`）与 `package_precheck_v1.2.1/check_package.py`（自动过滤已被 `rev 689` 废止的旧 `3.10` 字段噪音）。
+2. **五大确定性外置硬闸门（L1）**：基于飞书最新政策与 38+ 份真实打回报告固化为纯 Python/AST 扫描器（`gates/run_all_gates.py`）：
+   - `G1_056_delta`：全包（含历史 `expert_evidence`/`optimization_evidence`）双 reward `1e-12` 唯一性、正式脚本双写禁令、`historical_calibration_source_gap` 豁免反噬风险、非 `paper_faithful` 方法 `provenance.json` 绑定、离线 `file:` apt 源 `InRelease` 验签；
+   - `G2_contract_surface`：`environment/Dockerfile` 候选可见面 `V_public` 提取、`tests/` AST 拒绝分支提取、文件名 vs 目录名守卫扩圈（如 `os.walk` 误拦 `dirs`）、字符 vs UTF-8 字节口径缝；
+   - `G3_fault_attribution`：宽泛 `except Exception` 误判 `-10`、候选可控 `stdout` 伪造 `infra` 免责、非有限浮点数 `NaN/Inf` 与 `test.sh` 错误传播；
+   - `G4_rollout_rev689`：《返修指引 rev 689》全部 16 条红线（全包唯一 `task.toml`、禁 `docker_image`/Compose/BuildKit secret/`snapshot.ubuntu.com`、构建期禁探测 GPU、`Linux 5.4` 内核禁无回退 Landlock 与 `unshare --mount-proc`、CUDA `<= 12.2`、CPU 题 `gpus=0` 不锁核数内存、>=60s 固定 `sleep` 超时风险、题面迁出作者侧 `3σ` 要求、Reference 分落在 `[0.15, 0.80]`、单文件 `<= 5 GiB`）；
+   - `G5_replica_sync`：跨 `task.toml`、`instruction.md`、`tests/`、`solution/solve.sh` 多副本路径与移交契约一致性。
+3. **主力强模型对抗精审（L2 · 严禁弱小模型）**：所有跨文档语义契约比对必须由主力强模型（`inherit` / `pro`，**禁止路由给 `flash_lite`**）读取 L1 生成的 `contract_surface.json` 与原文执行三视角推演（详见 `references/adversarial-prompts.md`）。
 
 ---
 
-## 标准执行流（五步闭环，专为小模型防呆设计）
+## 标准执行路径
 
-### 第 0 步：`[M]` 运行机械切片器，锁定身份并生成 `scope.md`
+### 场景 A：单题包提交前深度自检（或自检-修复收敛 Loop）
 
-**在读任何受检文件之前**，先在包外空目录运行 `extract_worklist.py`（直接支持 `.zip` 流式只读或解压目录，几秒内完成，无需手动遍历百兆证据目录）：
-
-```bash
-python3 -I scripts/extract_worklist.py --zip /abs/path/to/pkg.zip --out-dir /abs/path/to/qa_prep
-# 或针对已解压目录：
-python3 -I scripts/extract_worklist.py --root /abs/path/to/pkg_dir --out-dir /abs/path/to/qa_prep
-```
-
-脚本自动生成四份确定性底稿（**只产工作单，不下结论**）：
-- `00-scope-and-map.md`：SHA-256 身份、压缩包越界/软链检查、`V_public_code`（Dockerfile `COPY` 进 Agent 镜像的公开代码集）、`T_trusted`（从 `test.sh` 追踪出的真实评分链，已自动剔除 `qa05_regression.py` 等非评分单测脚本）、`H_history` 体积分布。
-- `01-contract-workpack.md`：已自动豁免 `V_public` 同构代码镜像后的残余拒绝谓词表 `R01..Rnn`、同词干异单位口径对（如 `CHARS` vs `BYTES`）、`T_trusted` 常量表、题面正向断言表 `A01..Amm`。
-- `02-replicas-workpack.md`：同镜像/跨镜像依赖差值、正式 reward 清理检查、历史双 reward 目录 `1e-12` 容差核算与邻近撤销声明索引、资源与超时对照表。
-- `03-attribution-workpack.md`：全部 `except` 分支（预标 `BROAD→PENALTY` 与 `READS_STDOUT` 高危线索）、reward 写入点与 `subprocess` 调用清单。
-- `04-platform-rollout-workpack.md`：对齐《返修指引》`rev 689` 全部 16 条（多份 `task.toml`、`docker_image`、Compose、BuildKit secret、Ubuntu 时间快照、内场 `5.4` 内核 Landlock/`unshare -Ur`、CUDA `12.2`、单键 `reward.json`、CPU 规格、题面 `3σ` 残留）。详见 [references/09-平台最新政策与终检口径.md](references/09-平台最新政策与终检口径.md)。
-
-随后先读 `00-scope-and-map.md`，在报告目录写下 `scope.md`（明确本次是整包审阅还是指定切面部分审阅、必读文件列表、明确不逐行遍历的大体积归档目录及原因），再进入下一步。
-
-### 第 1 步：`[S]` 双向契约核对（走 `DT-1A` 与 `DT-1B`）
-
-打开 `01-contract-workpack.md`，配合通读 `instruction.md`、`task.toml` 与 `T_trusted` 源码，严格按 [references/08-原子决策树.md](references/08-原子决策树.md) 的 **`DT-1A` / `DT-1B`** 逐项落盘到 `assertions.md`，状态仅限五种：`一致` / `缺兑现点` / `口径不同` / `超额` / `待核`。
-
-- **防「口径缝」（`DT-1A`）**：重点检查工作单 B 节标出的同词干多单位常量（如题面承诺字符上限 `CHARS`，代码是否用等值字节 `BYTES` 误卡 UTF-8 中文注释）以及集合/白名单数量是否逐项相等。
-- **防「超额」与防「公开侧漏查误报」（`DT-1B`）**：
-  - `extract_worklist.py` 已把 `tests/` 与 `environment/public_eval/` 同构的拒绝逻辑机械豁免（消除 F1/F3 型系统性误报）。
-  - 对残余每条 `Rxx`，必须依次核对：(1) 是否触发候选 `-10`/拒绝；(2) `instruction.md` 是否已声明且作用对象范围一致（特别留意辅助函数 docstring 写 `"file's name"` 但外层循环是 `for name in dirs` 这类对象扩圈，如 0823 真缺陷 F2）；(3) **`V_public_code` 公开侧代码是否已披露**。只有题面与 `V_public` 均未披露、且合法提交可达时，才判定为 `超额`（`QA11`，`L0`）。
-
-阅读顺序与覆盖率自检见 [references/02-怎么读一个包.md](references/02-怎么读一个包.md)。
-
-### 第 2 步：`[S]` 多副本与历史资产核对（走 `DT-2` 与 `DT-4`）
-
-打开 `02-replicas-workpack.md`（需要时可辅以 `python3 -I scripts/gate30.py --root <目录> --auto-profile` 补充机械线索），按 **`DT-2` / `DT-4`** 逐项判定：
-
-- **依赖锁**：区分「同镜像内 `requirements` ↔ `constraints` 冲突/未钉死」（必判 `H03` `L0`）与「Agent vs Separate Verifier 跨镜像不同版本」（仅在破坏移交产物反序列化时判缺陷）。
-- **历史双 Reward 落点**：工作单已算出 `abs_diff` 与 `1e-12` 容差布尔值。超容差时回读邻近 `README.md`/`verdict.json`/`result.json`：已明确撤销 `reward.txt` 正式资格且保留原文件未改写分数的判合规留档；未撤销或强申双输出兼容的判 `CS03` `L0`。
-- **G03 记录兼容前置条件**：声称 `historical_calibration_source_gap` 前，核查训练/评测协议是否发生实质变更；协议已变却用「数学等价」代替重跑的判 `G03` 阻断。详见 [references/03-副本比对.md](references/03-副本比对.md) 与 [references/05-历史资产审计.md](references/05-历史资产审计.md)。
-
-### 第 3 步：`[S]` 错误路径归因核对（走 `DT-3`）
-
-打开 `03-attribution-workpack.md` 与 `tests/test.sh`，逐个核对异常分支、写分点与退出码：
-
-- `try` 块混合可信侧 I/O（私有资产/`env.reset`/`env.step`/磁盘满）与候选解析并统一判 `-10` ⇒ 结构性归因缺陷（`H04` `L0`）。
-- 免责 `infra` 分支读取候选可写流（子进程 `stdout`/`stderr`、候选文件、无父进程背书的 `rc==124`）⇒ 伪造免责后门（`QA06` `L0`）。
-- 罚 `-10` 时先写正式 `reward.json` 后写诊断 ⇒ 假分风险（`H04` `L0`）。详见 [references/04-归因.md](references/04-归因.md)。
-
-### 第 4 步：`[S→M]` 过克制清单与 `DT-5` 定级硬闸门，强校验内场对齐
-
-1. 对照 [references/07-克制.md](references/07-克制.md)（十条不认定）剔除无可达触发链或纯运行预测项。
-2. 对照 [references/08-原子决策树.md](references/08-原子决策树.md) 的 **`DT-5`（G3 阻断定级锁死）**：凡实锤误罚合法提交、放行硬违规、错归因可信故障或同镜像依赖/唯一 reward 违背的，**强制锁定 `blocking: true`（`L0`），严禁降级为建议**。
-3. 按 [references/内场对齐规范.md](references/内场对齐规范.md) 生成 `findings.json`（封闭 13 `rule` + 官方 90 `check_id` + `evidence[]` + `current_standard`/`project_continuation`），并**强制运行格式校验器**：
+1. **初始化收敛状态机并跑第一轮 L0+L1 硬闸门**（自动保留只读解包目录供 L2 阅读）：
    ```bash
-   python3 -I scripts/check_align.py /abs/path/to/findings.json
+   SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+   python3 "$SKILL_DIR/workflows/qa_loopctl.py" loop-init /path/to/task.zip --state-dir /tmp/qa_loop_task
+   python3 "$SKILL_DIR/workflows/qa_loopctl.py" loop-step --state-dir /tmp/qa_loop_task --keep-prepared
    ```
-   确认 `FAIL 0 项` 后，按 [references/06-输出与自检.md](references/06-输出与自检.md) 输出 `assertions.md`、`findings.md`、`report.md`（二态结论：**通过 / 不通过**，部分审阅则写「未发现该方面的缺陷」；审完重核输入包 SHA-256 未变）。
+   *(若仅做一次性单包扫描，直接运行：`python3 "$SKILL_DIR/gates/run_all_gates.py" /path/to/task.zip --out-dir /tmp/qa_out --keep-prepared`)*
+
+2. **执行 L2 主力强模型三视角对抗精审**：
+   - 先阅读 `references/adversarial-prompts.md` 与 `references/policy-056-and-rev689.md`；
+   - 阅读上一步产出的 `qa_gate_report.json`、`contract_surface.json`，并在 `_work/uqa_prepare/inspection/source` 中完整通读 `instruction.md`、`tests/*`、`solution/solve.sh` 与 `supplement/*`；
+   - 输出所有 `P0`（必死阻断）、`P1`（高危打回风险）、`P2`（工程加固建议），每条必须附带 `文件路径:行号`、触发反例与最小可行面修复方案。
+
+3. **循环收敛（Loop）**：
+   - 若检出 `P0/P1` 隐患并在本地完成修复重打包，调用：
+     ```bash
+     python3 "$SKILL_DIR/workflows/qa_loopctl.py" loop-step --state-dir /tmp/qa_loop_task --target /path/to/task_fixed.zip
+     ```
+   - 状态机自动对比上一轮结果，校验 `P0 == 0` 且 `new_regression_count == 0` 后判定 `converged: true` 方可放行提交。
 
 ---
 
-## 参考导航
+### 场景 B：多题包并行质检编排（Workflows）
 
-- **实操必读**：[references/08-原子决策树.md](references/08-原子决策树.md)、[references/09-平台最新政策与终检口径.md](references/09-平台最新政策与终检口径.md)、[references/内场对齐规范.md](references/内场对齐规范.md)、[references/07-克制.md](references/07-克制.md)
-- **原理深读**：[references/01-审查原理.md](references/01-审查原理.md)、[references/02-怎么读一个包.md](references/02-怎么读一个包.md)、[references/03-副本比对.md](references/03-副本比对.md)、[references/04-归因.md](references/04-归因.md)、[references/05-历史资产审计.md](references/05-历史资产审计.md)、[references/06-输出与自检.md](references/06-输出与自检.md)
-- **事后查漏（非审阅方法）**：[references/appendix-缺陷速查.md](references/appendix-缺陷速查.md)
+- **在 Antigravity 中（推荐原生多智能体工作流）**：
+  直接调用 `run_workflow` 工具执行内嵌工作流脚本：
+  ```python
+  run_workflow(
+      ScriptPath="/home/baimo/projects/_refs/adversarial-engineering-qa/workflows/multi_pkg_qa_workflow.py",
+      Description="多题包 L0+L1 硬闸门并发扫描与 L2 强模型对抗精审",
+      Args={
+          "packages": ["/abs/path/pkg1.zip", "/abs/path/pkg2.zip"],  # 留空则自动发现 submissions/ 下各题最新包
+          "skip_l2": False
+      }
+  )
+  ```
+- **在 ZCode / CLI 终端中**：
+  - 使用确定性工作流定义 `workflows/multi_pkg_qa.dwf.ts`，或直接通过 CLI 并发跑批处理硬闸门看板：
+    ```bash
+    python3 "$SKILL_DIR/workflows/qa_loopctl.py" batch /path/to/*.zip --out-dir ./reports/_batch_qa --jobs 4
+    ```
+
+---
+
+## 权威参考索引
+- `references/policy-056-and-rev689.md`：静态 `0.5.6-current.1` +《返修指引 rev 689》16 条红线速查表
+- `references/adversarial-prompts.md`：L2 主力强模型三视角对抗推演标准协议与输出 Schema
+- `references/field-pitfalls-catalog.md`：38+ 份真实质检报告提炼的十大高频死法字典

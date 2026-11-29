@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Shared utilities and data structures for AutoResearch QA outer & inner gates."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import tarfile
+import tempfile
+from typing import Any
+import zipfile
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
+
+
+@dataclass
+class GateFinding:
+    gate: str
+    check_id: str
+    rule: str
+    severity: str  # "P0" (blocking), "P1" (high rollout/static risk), "P2" (advisory)
+    title: str
+    reason: str
+    remediation: str
+    evidence: list[str] = field(default_factory=list)
+    responsibility: str = "author"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class TaskBundle:
+    input_path: Path
+    source_root: Path
+    task_root: Path  # absolute path to workspace/harbor_task (or detected task dir)
+    rel_task_root: str  # relative posix path from source_root
+    files: list[Path]  # all regular files under source_root
+    rel_files: list[str]  # sorted posix paths relative to source_root
+    task_toml_path: Path | None
+    task_config: dict[str, Any]
+    temp_dir: tempfile.TemporaryDirectory[str] | None = None
+
+    def rel(self, path: Path) -> str:
+        return path.resolve().relative_to(self.source_root.resolve()).as_posix()
+
+    def read_text_safe(self, path: Path, max_bytes: int = 2 * 1024 * 1024) -> str | None:
+        try:
+            if not path.is_file() or path.stat().st_size > max_bytes:
+                return None
+            return path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    def cleanup(self) -> None:
+        if self.temp_dir is not None:
+            self.temp_dir.cleanup()
+            self.temp_dir = None
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_toml_safe(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.is_file() or tomllib is None:
+        return {}
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _detect_task_root(source_root: Path) -> Path:
+    canonical = source_root / "workspace" / "harbor_task"
+    if canonical.is_dir():
+        return canonical
+    if (source_root / "task.toml").is_file() and (source_root / "instruction.md").is_file():
+        return source_root
+    for candidate in sorted(source_root.rglob("task.toml")):
+        if (candidate.parent / "instruction.md").is_file():
+            return candidate.parent
+    return canonical
+
+
+def load_bundle(input_path: Path, prepared_source_root: Path | None = None) -> TaskBundle:
+    input_path = input_path.expanduser().resolve()
+    temp_obj: tempfile.TemporaryDirectory[str] | None = None
+
+    if prepared_source_root is not None and prepared_source_root.is_dir():
+        source_root = prepared_source_root.resolve()
+    elif input_path.is_dir():
+        source_root = input_path
+    elif zipfile.is_zipfile(input_path):
+        temp_obj = tempfile.TemporaryDirectory(prefix="ar_qa_bundle_")
+        source_root = Path(temp_obj.name) / "source"
+        source_root.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(input_path) as zf:
+            zf.extractall(source_root)
+    elif tarfile.is_tarfile(input_path):
+        temp_obj = tempfile.TemporaryDirectory(prefix="ar_qa_bundle_")
+        source_root = Path(temp_obj.name) / "source"
+        source_root.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(input_path) as tf:
+            tf.extractall(source_root)
+    else:
+        raise ValueError(f"Unsupported bundle input (expected directory, .zip, or .tar*): {input_path}")
+
+    # Unwrap single top-level wrapper folder if it contains workspace/harbor_task inside it
+    entries = [p for p in source_root.iterdir() if p.name != "__MACOSX"]
+    if (
+        len(entries) == 1
+        and entries[0].is_dir()
+        and not (source_root / "workspace").exists()
+        and ((entries[0] / "workspace").exists() or (entries[0] / "task.toml").exists())
+    ):
+        source_root = entries[0].resolve()
+
+    task_root = _detect_task_root(source_root).resolve()
+    rel_task_root = (
+        task_root.relative_to(source_root).as_posix()
+        if task_root.is_relative_to(source_root) and task_root != source_root
+        else "."
+    )
+
+    files: list[Path] = []
+    rel_files: list[str] = []
+    for p in sorted(source_root.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        rel = p.relative_to(source_root).as_posix()
+        files.append(p)
+        rel_files.append(rel)
+
+    toml_path = task_root / "task.toml" if (task_root / "task.toml").is_file() else None
+    cfg = parse_toml_safe(toml_path)
+    return TaskBundle(
+        input_path=input_path,
+        source_root=source_root,
+        task_root=task_root,
+        rel_task_root=rel_task_root,
+        files=files,
+        rel_files=rel_files,
+        task_toml_path=toml_path,
+        task_config=cfg,
+        temp_dir=temp_obj,
+    )
+
+
+def line_number_for_offset(text: str, offset: int) -> int:
+    return text.count("\n", 0, max(0, offset)) + 1
+
+
+def find_regex_lines(text: str, pattern: str | re.Pattern[str], flags: int = 0) -> list[tuple[int, str]]:
+    rx = re.compile(pattern, flags) if isinstance(pattern, str) else pattern
+    hits: list[tuple[int, str]] = []
+    for idx, line in enumerate(text.splitlines(), start=1):
+        if rx.search(line):
+            hits.append((idx, line.strip()))
+    return hits
+
+
+def atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    shutil.move(str(tmp), str(path))
