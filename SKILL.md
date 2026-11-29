@@ -42,6 +42,7 @@ python3 -I scripts/extract_worklist.py --root /abs/path/to/pkg_dir --out-dir /ab
 - `01-contract-workpack.md`：已自动豁免 `V_public` 同构代码镜像后的残余拒绝谓词表 `R01..Rnn`、同词干异单位口径对（如 `CHARS` vs `BYTES`）、`T_trusted` 常量表、题面正向断言表 `A01..Amm`。
 - `02-replicas-workpack.md`：同镜像/跨镜像依赖差值、正式 reward 清理检查、历史双 reward 目录 `1e-12` 容差核算与邻近撤销声明索引、资源与超时对照表。
 - `03-attribution-workpack.md`：全部 `except` 分支（预标 `BROAD→PENALTY` 与 `READS_STDOUT` 高危线索）、reward 写入点与 `subprocess` 调用清单。
+- `04-platform-rollout-workpack.md`：对齐《返修指引》`rev 689` 全部 16 条（多份 `task.toml`、`docker_image`、Compose、BuildKit secret、Ubuntu 时间快照、内场 `5.4` 内核 Landlock/`unshare -Ur`、CUDA `12.2`、单键 `reward.json`、CPU 规格、题面 `3σ` 残留）。详见 [references/09-平台最新政策与终检口径.md](references/09-平台最新政策与终检口径.md)。
 
 随后先读 `00-scope-and-map.md`，在报告目录写下 `scope.md`（明确本次是整包审阅还是指定切面部分审阅、必读文件列表、明确不逐行遍历的大体积归档目录及原因），再进入下一步。
 
@@ -86,6 +87,6 @@ python3 -I scripts/extract_worklist.py --root /abs/path/to/pkg_dir --out-dir /ab
 
 ## 参考导航
 
-- **实操必读**：[references/08-原子决策树.md](references/08-原子决策树.md)、[references/内场对齐规范.md](references/内场对齐规范.md)、[references/07-克制.md](references/07-克制.md)
+- **实操必读**：[references/08-原子决策树.md](references/08-原子决策树.md)、[references/09-平台最新政策与终检口径.md](references/09-平台最新政策与终检口径.md)、[references/内场对齐规范.md](references/内场对齐规范.md)、[references/07-克制.md](references/07-克制.md)
 - **原理深读**：[references/01-审查原理.md](references/01-审查原理.md)、[references/02-怎么读一个包.md](references/02-怎么读一个包.md)、[references/03-副本比对.md](references/03-副本比对.md)、[references/04-归因.md](references/04-归因.md)、[references/05-历史资产审计.md](references/05-历史资产审计.md)、[references/06-输出与自检.md](references/06-输出与自检.md)
 - **事后查漏（非审阅方法）**：[references/appendix-缺陷速查.md](references/appendix-缺陷速查.md)

@@ -1286,6 +1286,175 @@ def write_markdown_workpacks(out_dir: Path, data: dict[str, Any]) -> None:
         lines3.append(f"- `{sp['location']}` (`{sp['func']}`, `timeout={sp['has_explicit_timeout']}`): `{sp['call']}`")
     (out_dir / "03-attribution-workpack.md").write_text("\n".join(lines3) + "\n", encoding="utf-8")
 
+    # 04-platform-rollout-workpack.md（对齐《返修指引》rev 689 16条 + ICM + 返修指南）
+    p4 = data["pack4_platform_rollout"]
+    lines4 = [
+        "# 04 · 平台构建与终检预检工作单（对齐《返修指引》rev 689 16条 +《返修指南》）",
+        "",
+        "> 区分：**静态阻断线索**会直接触发 0.5.6 FAIL；**终检/Rollout 预警**不作为静态拒收依据，但须写入报告提醒平台实跑风险。",
+        "",
+        "## 1. 构建层 9 项线索（Build 1..9）",
+        "",
+        f"- **B1 体积与最大单文件**: 解压总计 `{ident['uncompressed_bytes'] / (1024**3):.2f} GiB`（建议 ≤20G，上限 ≤50G；单文件 >5G 触发单层上限）",
+    ]
+    for lf in p4["top_largest_files"]:
+        lines4.append(f"  - `{lf['path']}`: `{lf['bytes'] / (1024**2):.1f} MiB`")
+    lines4 += [
+        f"- **B4/B-C03 时间快照与第三方镜像源线索**: `{p4['mirror_and_snapshot_hits'] or '无'}`",
+        f"- **B3/B5 构建期在线下载（404/429 风险）线索**: `{p4['online_download_hits'] or '无'}`",
+        f"- **B6 BuildKit Secret 挂载线索（Case 1 必死）**: `{p4['buildkit_secret_hits'] or '无'}`",
+        f"- **B7 全包 `task.toml` 列表（Case 6 要求仅保留唯一一份主配置）**: `{p4['all_task_toml_files']}`",
+        f"- **B8 `task.toml` 配置 `docker_image` 线索**: `{p4['docker_image_keys'] or '无'}`",
+        f"- **B9 Compose 多容器文件线索**: `{p4['compose_files'] or '无'}`",
+        "",
+        "## 2. 执行与终检层 7+1 项线索（Exec 1..7 + 题面 3σ 迁出）",
+        "",
+        f"- **E1 内场 `5.4` 内核隔离兼容线索（Landlock / `unshare -Ur` / `procfs` / `bubblewrap`）**: `{json.dumps(p4['isolation_signals'], ensure_ascii=False)}`",
+        f"- **E2/E6 GPU `gpu_types` 与 CPU 资源规格**: `agent_gpus={p4['gpu_cpu_summary']['agent_gpus']}`, `gpu_types={p4['gpu_cpu_summary']['agent_gpu_types']}`, `cpu_task_declares_cpus_or_mem={p4['gpu_cpu_summary']['cpu_task_declares_cpus_or_mem']}`",
+        f"- **E3 CUDA 版本线索（内场仅保证 `12.2`）**: `{p4['cuda_version_tokens'] or '无显式 CUDA 版本号'}`",
+        f"- **E4 评分器写 `reward.json` 多键线索（指引要求仅 `{{'reward': v}}` 单值）**: `{p4['multi_key_reward_leads'] or '无（单键或动态字典）'}`",
+        f"- **E7 Oracle/解法长 `sleep` 阻塞线索（1h 预检超时风险）**: `{p4['long_sleep_leads'] or '无'}`",
+        f"- **题面 `3σ` / 作者校准词条命中（核对是否误作 Solver 完成义务）**: `{p4['instruction_3sigma_hits'] or '无'}`",
+    ]
+    (out_dir / "04-platform-rollout-workpack.md").write_text("\n".join(lines4) + "\n", encoding="utf-8")
+
+
+def build_pack4_platform_rollout(fs: PackageFS, part: dict[str, Any]) -> dict[str, Any]:
+    """机械扫描《返修指引》rev 689 全部 16 条及《返修指南》高频构建/终检风险点。"""
+    toml_data = part["task_toml"]
+    top_largest = [
+        {"path": k, "bytes": v}
+        for k, v in sorted(fs.sizes.items(), key=lambda kv: kv[1], reverse=True)[:5]
+    ]
+    all_task_tomls = [f for f in fs.files if posixpath.basename(f) == "task.toml"]
+    compose_files = [
+        f for f in fs.files
+        if posixpath.basename(f) in {"docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"}
+    ]
+
+    docker_image_keys: list[str] = []
+    for sec_name, sec_val in [
+        ("top", toml_data),
+        ("environment", toml_data.get("environment", {})),
+        ("verifier", toml_data.get("verifier", {})),
+        ("verifier.environment", toml_data.get("verifier", {}).get("environment", {})),
+    ]:
+        if isinstance(sec_val, dict) and sec_val.get("docker_image"):
+            docker_image_keys.append(f"{sec_name}.docker_image={sec_val.get('docker_image')!r}")
+
+    mirror_hits: list[str] = []
+    download_hits: list[str] = []
+    secret_hits: list[str] = []
+    cuda_tokens: set[str] = set()
+
+    for df_key in ("agent_dockerfile", "verifier_dockerfile"):
+        df_path = part.get(df_key)
+        if not df_path:
+            continue
+        for ln, ins in join_dockerfile_continuations(fs.read_text(df_path)):
+            loc = f"{df_path}:{ln}"
+            if re.search(r"--mount=type=secret", ins):
+                secret_hits.append(f"{loc}: {ins[:140]}")
+            for m_pat in (
+                r"snapshot\.ubuntu\.com[^\s\"']*",
+                r"snapshot\.debian\.org[^\s\"']*",
+                r"mirrors\.(?:tuna\.tsinghua|aliyun|ustc|cloud\.tencent|163|Bfsu)[^\s\"']*",
+                r"pypi\.tuna\.tsinghua\.edu\.cn[^\s\"']*",
+            ):
+                for m in re.finditer(m_pat, ins, re.IGNORECASE):
+                    mirror_hits.append(f"{loc}: {m.group(0)}")
+            if re.search(r"\b(npm|yarn|pnpm)\s+install\b", ins) and "bnpm.byted.org" not in fs.read_text(df_path):
+                mirror_hits.append(f"{loc}: npm/yarn/pnpm install 未配置 bnpm.byted.org")
+            if re.search(r"\b(wget|curl)\s+https?://|\bgit\s+clone\s+https?://|huggingface\.co", ins, re.IGNORECASE):
+                download_hits.append(f"{loc}: {ins[:140]}")
+            for cm in re.finditer(r"nvidia/cuda:([0-9]+\.[0-9]+(?:\.[0-9]+)?)", ins):
+                cuda_tokens.add(f"base_image={cm.group(1)}")
+
+    for rf in fs.files:
+        if rf.startswith(part["task_root"]) and posixpath.basename(rf).startswith(("requirements", "constraints")) and rf.endswith(".txt"):
+            txt_r = fs.read_text(rf)
+            for cm in re.finditer(r"\+cu(\d{3})\b|nvidia-cuda-[a-z0-9-]+-cu(\d+)", txt_r):
+                tok = cm.group(1) or cm.group(2)
+                cuda_tokens.add(f"wheel_cu={tok}")
+
+    # Landlock / unshare / bubblewrap 信号扫描
+    iso_signals: dict[str, list[str]] = {"landlock": [], "unshare": [], "procfs_mount": [], "bubblewrap": []}
+    multi_key_reward: list[str] = []
+    scan_code_set = sorted(set(part["T_trusted"]) | set(part["V_public_code"]))
+    for cf in scan_code_set:
+        if not cf.endswith((".py", ".sh")):
+            continue
+        txt_c = fs.read_text(cf)
+        for ln, raw in enumerate(txt_c.splitlines(), 1):
+            code_ln = raw.split("#", 1)[0]
+            if not code_ln.strip():
+                continue
+            if re.search(r"landlock|444\b.*ruleset", code_ln, re.IGNORECASE):
+                iso_signals["landlock"].append(f"{cf}:{ln}")
+            if re.search(r"\bunshare\b", code_ln):
+                iso_signals["unshare"].append(f"{cf}:{ln}: {code_ln.strip()[:100]}")
+            if re.search(r"mount\s+-t\s+proc|--mount-proc", code_ln):
+                iso_signals["procfs_mount"].append(f"{cf}:{ln}")
+            if re.search(r"\bbwrap\b|bubblewrap", code_ln):
+                iso_signals["bubblewrap"].append(f"{cf}:{ln}")
+
+        if cf in part["T_trusted"] and cf.endswith(".py"):
+            try:
+                tree = ast.parse(txt_c)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Dict):
+                        keys = [k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+                        if "reward" in keys and len(keys) > 1:
+                            multi_key_reward.append(f"{cf}:{getattr(node, 'lineno', 0)} keys={keys[:6]}")
+            except SyntaxError:
+                pass
+
+    iso_compact = {k: v[:8] for k, v in iso_signals.items() if v}
+
+    # Oracle/solution 长 sleep 检查 & instruction 3σ 检查
+    long_sleeps: list[str] = []
+    for sf in part["O_oracle"]:
+        if sf.endswith((".sh", ".py")):
+            for ln, raw in enumerate(fs.read_text(sf).splitlines(), 1):
+                code_ln = raw.split("#", 1)[0]
+                m = re.search(r"\bsleep\s*\(?\s*(\d+)", code_ln)
+                if m and int(m.group(1)) >= 10:
+                    long_sleeps.append(f"{sf}:{ln}: {code_ln.strip()[:100]}")
+
+    inst_3sigma: list[str] = []
+    inst_path = part["instruction_path"]
+    for ln, raw in enumerate(fs.read_text(inst_path).splitlines(), 1):
+        if re.search(r"3\s*σ|3\s*\\sigma|3\s*-?\s*sigma|三倍标准差|三标准差", raw, re.IGNORECASE):
+            inst_3sigma.append(f"{inst_path}:{ln}: {raw.strip()[:160]}")
+
+    env_tbl = toml_data.get("environment", {})
+    agent_gpus = env_tbl.get("gpus")
+    agent_gpu_types = env_tbl.get("gpu_types")
+    cpu_declares_spec = (
+        agent_gpus == 0
+        and (env_tbl.get("cpus") is not None or env_tbl.get("memory_mb") is not None)
+    )
+
+    return {
+        "top_largest_files": top_largest,
+        "all_task_toml_files": all_task_tomls,
+        "docker_image_keys": docker_image_keys,
+        "compose_files": compose_files,
+        "buildkit_secret_hits": secret_hits,
+        "mirror_and_snapshot_hits": mirror_hits,
+        "online_download_hits": download_hits,
+        "isolation_signals": iso_compact,
+        "cuda_version_tokens": sorted(cuda_tokens),
+        "gpu_cpu_summary": {
+            "agent_gpus": agent_gpus,
+            "agent_gpu_types": agent_gpu_types,
+            "cpu_task_declares_cpus_or_mem": cpu_declares_spec,
+        },
+        "multi_key_reward_leads": multi_key_reward[:10],
+        "long_sleep_leads": long_sleeps,
+        "instruction_3sigma_hits": inst_3sigma,
+    }
+
 
 def extract_all(root: Path | None, zip_path: Path | None, out_dir: Path) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1294,15 +1463,17 @@ def extract_all(root: Path | None, zip_path: Path | None, out_dir: Path) -> dict
         p1 = build_pack1_contract(fs, part)
         p2 = build_pack2_replicas(fs, part)
         p3 = build_pack3_attribution(fs, part)
+        p4 = build_pack4_platform_rollout(fs, part)
         data = {
-            "schema": "aeqa-worklist/3.2",
-            "note": "本文件由机械切片器生成，只提供确定性集合、AST谓词与副本对照，不包含PASS/FAIL结论；须由审阅者按 references/08-原子决策树.md 完成 [S] 判读。",
+            "schema": "aeqa-worklist/3.3",
+            "note": "本文件由机械切片器生成，只提供确定性集合、AST谓词、副本对照与平台预检线索，不包含PASS/FAIL结论；须由审阅者按 references/08-原子决策树.md 与 09-平台最新政策与终检口径.md 完成 [S] 判读。",
             "identity": fs.identity,
             "safety_issues": fs.safety_issues,
             "partition": part,
             "pack1_contract": p1,
             "pack2_replicas": p2,
             "pack3_attribution": p3,
+            "pack4_platform_rollout": p4,
         }
     (out_dir / "worklist.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     write_markdown_workpacks(out_dir, data)
