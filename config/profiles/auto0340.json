@@ -1,70 +1,80 @@
 {
-  "schema": "aeqa-profile/3.0",
-  "profile": "auto0340",
-  "task_label": "auto0340（RL 与决策控制 / TD-MPC2）",
-  "detect_markers": {
-    "workspace/harbor_task/tests/hard_gate.py": "存在",
-    "workspace/harbor_task/solution/tdmpc2": "存在（TD-MPC2 代码树）"
+ "schema": "aeqa-profile/3.0",
+ "profile": "auto0340",
+ "task_label": "auto0340（RL 与决策控制 / TD-MPC2）",
+ "detect_markers": {
+  "!hard_gate.py": "存在（TD-MPC2 hard gate）",
+  "!tdmpc2": "存在（TD-MPC2 代码树）"
+ },
+ "paths": {
+  "task": "workspace/harbor_task",
+  "evaluate_verify": "workspace/harbor_task/tests/evaluate_verify.py",
+  "hard_gate": "workspace/harbor_task/tests/hard_gate.py",
+  "sigma_gate": "workspace/harbor_task/tests/sigma_b_gate.py",
+  "anchors": "workspace/harbor_task/tests/anchors.json",
+  "protocol_config": "workspace/harbor_task/tests/protocol_config.yaml",
+  "g03_binding": "optimization_evidence/protocol_binding.json",
+  "reference_runs": "optimization_evidence/reference_runs",
+  "baseline_runs": "optimization_evidence/baseline_runs"
+ },
+ "applicable_rules": [
+  "canonical_task_toml",
+  "no_expert_docker_image",
+  "single_formal_reward",
+  "hard_gate_minus_10",
+  "trusted_fault_no_score",
+  "oracle_handoff_source_before_training",
+  "g03_role_source_binding_protocol",
+  "dependency_lock",
+  "resource_disk_declared",
+  "resource_instruction_mirrors",
+  "apt_offline_or_pinned",
+  "offline_deb_manifest_consistent",
+  "base_image_digest_pinned",
+  "trusted_fault_infra_marked",
+  "parent_env_fault_infra",
+  "snapshot_trusted_io_infra",
+  "source_size_contract_aligned",
+  "ckpt_size_contract_aligned",
+  "historical_reward_consistent",
+  "nop_reward_authority_declared"
+ ],
+ "not_applicable_rules": [
+  "public_contract_nonlocal",
+  "public_contract_staged_import",
+  "guard_unchanged_contract",
+  "best_method_restored_starter_adapter",
+  "best_method_allowed_frozen_ast",
+  "best_method_source_binding_synced",
+  "trusted_policy_not_loosened"
+ ],
+ "not_applicable_reason": {
+  "public_contract_nonlocal": "0340 无 protocol.json 的 nonlocal 拒绝清单（用 hard_gate.py 的 G1-G6 门）",
+  "public_contract_staged_import": "0340 无 staged import 白名单机制",
+  "guard_unchanged_contract": "0340 的 guard 是 hard_gate.py（AST 检查），不是 contract_guard.py",
+  "best_method_*": "0340 用 optimization_evidence/，无 best_method_selection.json",
+  "trusted_policy_not_loosened": "0340 无 contract_policy.json"
+ },
+ "checks": {
+  "oracle": {
+   "entry": "solution/solve.sh",
+   "data_root_marker": "ORACLE_DATA_ROOT",
+   "must_not_delete_output_dir": true
   },
-  "paths": {
-    "task": "workspace/harbor_task",
-    "evaluate_verify": "workspace/harbor_task/tests/evaluate_verify.py",
-    "hard_gate": "workspace/harbor_task/tests/hard_gate.py",
-    "sigma_gate": "workspace/harbor_task/tests/sigma_b_gate.py",
-    "anchors": "workspace/harbor_task/tests/anchors.json",
-    "protocol_config": "workspace/harbor_task/tests/protocol_config.yaml",
-    "g03_binding": "optimization_evidence/protocol_binding.json",
-    "reference_runs": "optimization_evidence/reference_runs",
-    "baseline_runs": "optimization_evidence/baseline_runs"
+  "g03": {
+   "protocol_binding_required": true,
+   "reference_uniqueness": "单一正式 Reference 实现",
+   "protocol_change_blocks_waiver": true
   },
-  "applicable_rules": [
-    "canonical_task_toml", "no_expert_docker_image", "single_formal_reward",
-    "hard_gate_minus_10", "trusted_fault_no_score",
-    "oracle_handoff_source_before_training",
-    "g03_role_source_binding_protocol",
-    "dependency_lock", "resource_disk_declared", "resource_instruction_mirrors",
-    "apt_offline_or_pinned", "offline_deb_manifest_consistent",
-    "base_image_digest_pinned",
-    "trusted_fault_infra_marked", "parent_env_fault_infra", "snapshot_trusted_io_infra",
-    "source_size_contract_aligned", "ckpt_size_contract_aligned",
-    "historical_reward_consistent", "nop_reward_authority_declared"
-  ],
-  "not_applicable_rules": [
-    "public_contract_nonlocal",
-    "public_contract_staged_import",
-    "guard_unchanged_contract",
-    "best_method_restored_starter_adapter",
-    "best_method_allowed_frozen_ast",
-    "best_method_source_binding_synced",
-    "trusted_policy_not_loosened"
-  ],
-  "not_applicable_reason": {
-    "public_contract_nonlocal": "0340 无 protocol.json 的 nonlocal 拒绝清单（用 hard_gate.py 的 G1-G6 门）",
-    "public_contract_staged_import": "0340 无 staged import 白名单机制",
-    "guard_unchanged_contract": "0340 的 guard 是 hard_gate.py（AST 检查），不是 contract_guard.py",
-    "best_method_*": "0340 用 optimization_evidence/，无 best_method_selection.json",
-    "trusted_policy_not_loosened": "0340 无 contract_policy.json"
+  "source_limits": {
+   "public_chars": 1600000,
+   "code_char_const": "MAX_FROZEN_SOURCE_CHARS",
+   "code_byte_const": "MAX_FROZEN_SOURCE_BYTES",
+   "must_be_same_semantics": true
   },
-  "checks": {
-    "oracle": {
-      "entry": "solution/solve.sh",
-      "data_root_marker": "ORACLE_DATA_ROOT",
-      "must_not_delete_output_dir": true
-    },
-    "g03": {
-      "protocol_binding_required": true,
-      "reference_uniqueness": "单一正式 Reference 实现",
-      "protocol_change_blocks_waiver": true
-    },
-    "source_limits": {
-      "public_chars": 1600000,
-      "code_char_const": "MAX_FROZEN_SOURCE_CHARS",
-      "code_byte_const": "MAX_FROZEN_SOURCE_BYTES",
-      "must_be_same_semantics": true
-    },
-    "ckpt_limit": {
-      "max_bytes": 4294967296,
-      "must_be_disclosed": true
-    }
+  "ckpt_limit": {
+   "max_bytes": 4294967296,
+   "must_be_disclosed": true
   }
+ }
 }

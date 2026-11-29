@@ -3,8 +3,8 @@
  "profile": "auto2001",
  "task_label": "auto2001（APAVA 脑电 AD 检测 / 参数门）",
  "detect_markers": {
-  "workspace/harbor_task/tests/trusted_param_count.py": "存在（参数量可信测量）",
-  "workspace/harbor_task/tests/infer_candidate.py": "存在"
+  "!trusted_param_count.py": "存在（参数量可信测量）",
+  "!infer_candidate.py": "存在"
  },
  "paths": {
   "task": "workspace/harbor_task",

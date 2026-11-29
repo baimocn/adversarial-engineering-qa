@@ -27,7 +27,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parent
+# 兼容两种布局：仓库 scripts/gate30.py（父目录是仓库根）与档案根 gate30.py
+REPO = HERE.parent if (HERE.parent / "config" / "profiles").is_dir() else HERE
 PROFILES = REPO / "config" / "profiles"
 
 
@@ -711,14 +712,28 @@ class Gate:
 
 
 def detect_profile(root: Path) -> str:
-    """按 detect_markers 自动识别 profile。"""
+    """按 detect_markers 自动识别 profile。
+
+    marker 用**文件名**而非固定相对路径匹配（前缀 ! 表示按文件名）：
+    各题的目录深度不一（0340 是包根、2768 是 workspace/harbor_task），
+    用固定相对路径会识别失败并错误落到 default profile。
+    识别只是省事，审阅者始终可用 --profile 覆盖。
+    """
     best, best_score = "default", 0
     for pf in PROFILES.glob("*.json"):
         if pf.name.startswith("_"):
             continue
         d = jload(pf)
         markers = d.get("detect_markers") or {}
-        score = sum(1 for m in markers if (root / m).exists())
+        score = 0
+        for m in markers:
+            if m.startswith("!"):
+                # !name → 全树按文件名匹配，忽略目录深度
+                target = Path(m[1:]).name
+                if any(p.name == target for p in root.rglob(target)):
+                    score += 1
+            elif (root / m).exists():
+                score += 1
         if score > best_score:
             best, best_score = d.get("profile", pf.stem), score
     return best
@@ -753,27 +768,36 @@ def main():
     counts = {"pass": 0, "fail": 0, "skipped": 0, "manual": 0}
     for f in findings:
         counts[f["status"]] = counts.get(f["status"], 0) + 1
-    decision = "FAIL" if counts["fail"] else "PASS"
+
+    # 注意：本脚本只产线索，不产结论。
+    #   "fail" 表示「机械规则未通过」，必须回到源码人工确认后才是 finding。
+    #   "pass" 不代表该规则在语义上成立，只代表没扫出可疑点。
+    #   结论由审阅者按 SKILL.md 五要素出，不由本脚本出。
+    leads = [f for f in findings if f["status"] in ("fail", "manual")]
 
     result = {
-        "schema": "aeqa-gate/3.0",
+        "schema": "aeqa-leads/3.1",
         "root": str(root),
         "profile": profile.get("profile"),
-        "decision": decision,
+        "note": "机械线索扫描，不构成质检结论。每条 lead 须回源码确认。",
         "counts": counts,
-        "findings": findings,
+        "leads": leads,
+        "all_checks": findings,
     }
     if args.out:
         Path(args.out).write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
 
-    print(f"=== aeqa 3.0 gate | profile={profile.get('profile')} | {decision} ===")
-    print(f"pass={counts['pass']} fail={counts['fail']} manual={counts['manual']} skipped={counts['skipped']}\n")
+    print(f"=== aeqa 线索扫描 | profile={profile.get('profile')} | 不构成结论 ===")
+    print(f"线索={counts['fail']} 待人工={counts['manual']} 未命中={counts['pass']} 不适用={counts['skipped']}\n")
     for f in findings:
         if f["status"] == "pass" and not args.verbose:
             continue
-        icon = {"pass": "✓", "fail": "✗", "manual": "?", "skipped": "·"}[f["status"]]
+        icon = {"pass": "·", "fail": "!", "manual": "?", "skipped": "-"}[f["status"]]
         print(f"  {icon} [{f['rule']}] {f['reason'][:160]}")
-    return 0 if decision == "PASS" else 1
+    if leads:
+        print(f"\n以上 {len(leads)} 条为待确认线索：请按 SKILL.md 逐条回源码，")
+        print("补 file:line + trigger + impact + remediation + responsibility 后才写成 finding。")
+    return 0
 
 
 if __name__ == "__main__":

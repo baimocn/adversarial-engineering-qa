@@ -3,8 +3,8 @@
  "profile": "auto2768",
  "task_label": "auto2768（图学习 / label noise）",
  "detect_markers": {
-  "tests/contract_policy.json": "存在即为 2768 系",
-  "tests/calibration.json": "存在"
+  "!contract_policy.json": "存在即为 2768 系",
+  "!calibration.json": "存在"
  },
  "paths": {
   "task": "workspace/harbor_task",

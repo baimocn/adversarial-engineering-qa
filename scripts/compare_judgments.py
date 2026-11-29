@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# ===== 非活动历史文件（aeqa 3.1 起）=====
+# 本文件不属于当前审阅路由，不作为当前判据，不提供结论。
+# 当前唯一入口见 SKILL.md；机械线索扫描见 scripts/gate30.py。
+# 保留本文件仅作演进记录与消融/回归参考；其输出不得直接写成 finding。
+# ==========================================
 """Batch-compare subjective judgments for all items in a directory.
 
 Expected layout:

@@ -3,8 +3,8 @@
  "profile": "auto0823",
  "task_label": "auto0823（长尾图像分类 / 沙盒读出）",
  "detect_markers": {
-  "workspace/harbor_task/tests/sandbox_readout.py": "存在（沙盒读出）",
-  "workspace/harbor_task/tests/submission_contract.py": "存在"
+  "!sandbox_readout.py": "存在（沙盒读出）",
+  "!submission_contract.py": "存在"
  },
  "paths": {
   "task": "workspace/harbor_task",
