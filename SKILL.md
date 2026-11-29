@@ -83,7 +83,16 @@ agent_created: true
 - 题面写 `a file's name`，代码对**目录名**也做私有名判定 → 目录 `anchors/` 触发 −10
 - 题面没提 `provenance.json` 需要 `schema_version`，代码强制 `== 1` → 自行改写 provenance 的候选踩 FORMAT_ERROR
 
-**判据**：把所有 `raise`（尤其带 FORMAT_ERROR / −10 的）列出来，逐个问"题面写过这个条件吗"。没写过，且题面没有"实现细节由代码决定"的兜底声明 → `超额`。
+**判据**：把所有 `raise`（尤其带 FORMAT_ERROR / −10 的）列出来，逐个问两层：
+
+1. **题面写过这个条件吗？**
+2. **候选可见的公开代码里写过吗？**（`environment/public_eval/`、`environment/starter/`、题面示例）
+
+两层都没有，且题面没有"实现细节由代码决定"的兜底 → `超额`。
+
+**第 2 层最容易漏。** 题包常有两份同名文件：`tests/` 不发给候选，`environment/public_eval/` 随镜像发。
+内容可能只差几行注释。我在这上面连错两次（0823 的两个"缺陷"其实公开侧都写着，
+`submission_contract.py:690` 和 `:26/:277/:402`），三份独立审阅犯了同一个错。
 
 怎么读见 [references/02-怎么读一个包.md](references/02-怎么读一个包.md)。
 
