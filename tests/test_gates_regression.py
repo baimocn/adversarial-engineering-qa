@@ -416,10 +416,26 @@ def score_paths(args, ok):
                 encoding="utf-8",
             )
 
+            # Landlock symbolic-constant call with fallback -> rollout_rev689 P1 (must NOT be silently swallowed)
+            (ht / "tests" / "sandbox_ll.py").write_text(
+                """import ctypes
+_SYS_LANDLOCK_CREATE_RULESET = 444
+def apply_ll():
+    report = {"applied": False, "self_test": "skipped"}
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.syscall(_SYS_LANDLOCK_CREATE_RULESET, 0, 0, 0) < 0:
+        return report
+    report["applied"] = True
+    return report
+""",
+                encoding="utf-8",
+            )
+
             b = load_bundle(root)
             f1 = run_gate_056_delta(b)
             f2, _ = run_gate_contract_surface(b)
             f3 = run_gate_fault_attribution(b)
+            f4 = run_gate_rollout_rev689(b)
             all_titles = [f.title for f in [*f1, *f2, *f3]]
             joined = " | ".join(all_titles)
 
@@ -431,6 +447,18 @@ def score_paths(args, ok):
             self.assertIn("磁盘容量声明", joined)
             self.assertIn("局部嵌套函数 `_late_fn`", joined)
             self.assertIn("函数 `bad_poll_before_comm`", joined)
+            self.assertTrue(
+                any(
+                    "bad_poll_before_comm" in f.title and f.severity == "P0" and f.track == "static_056"
+                    for f in f3
+                )
+            )
+            self.assertTrue(
+                any(
+                    "Landlock" in f.title and f.severity == "P1" and f.track == "rollout_rev689"
+                    for f in f4
+                )
+            )
             self.assertIn("函数 `bad_mkdtemp_nobody`", joined)
             self.assertIn("混用 `-1` 与 `-10`", joined)
             self.assertIn("非数值 error 哨兵", joined)

@@ -89,6 +89,7 @@
 - **顶层 `decision` 与 `l2_verdict`**：
   - `decision`：若 `static_056_decision == "FAIL"` 或 `rollout_rev689_decision == "FAIL"` 则为 **`FAIL`**；否则若 `static_056_decision == "WARN"` 则为 **`WARN`**；否则 **`PASS`**。
   - `l2_verdict`：对应 `FAIL_BLOCKING` / `WARN_HIGH_RISK` / `PASS`。
+- **JSON 语法自检**：所有对象键与字符串值必须严格以英文双引号 `"` 起止（严禁混用单引号 `'` 闭合或保留未转义换行符），确保下游自动化解析零失败。
 
 ```json
 {

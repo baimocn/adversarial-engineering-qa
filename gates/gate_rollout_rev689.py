@@ -457,7 +457,8 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                     h
                     for h in find_regex_lines(
                         scan_txt,
-                        r"\blandlock_create_ruleset\b|\blandlock_add_rule\b|\blandlock_restrict_self\b|\bimport\s+landlock\b|\bfrom\s+landlock\b|\bsyscall\s*\(\s*(?:444|445|446)\b",
+                        r"(?:landlock_create_ruleset|landlock_add_rule|landlock_restrict_self)|\bimport\s+landlock\b|\bfrom\s+landlock\b|\bsyscall\s*\(\s*(?:444|445|446)\b",
+                        flags=re.IGNORECASE,
                     )
                     if not h[1].startswith("#") and not h[1].startswith("//")
                 ]
@@ -481,6 +482,23 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                                     "内场沙箱内核为 Linux 5.4（Landlock 需 >=5.13），实跑必返 ENOSYS(38)（Case 5）。"
                                 ),
                                 remediation="按《返修指引》执行 #1 改用 `unshare -Ur`（不重挂 procfs）或 `bubblewrap`，或实现安全降级加可信探针。",
+                                evidence=[f"{rel_f}:{ll_hits[0][0]}"],
+                                track="rollout_rev689",
+                            )
+                        )
+                    else:
+                        findings.append(
+                            GateFinding(
+                                gate="G4_rollout_rev689",
+                                check_id="H03",
+                                rule="runtime_failure",
+                                severity="P1",
+                                title="检测到 Landlock 系统调用（含降级字段，须核验内场 Linux 5.4 是否仍会 fail-closed 退出）",
+                                reason=(
+                                    f"{rel_f}:{ll_hits[0][0]} 发起 Landlock 系统调用；虽本文件含 `skipped`/`ENOSYS`/`audit_only` 等回退字样，"
+                                    "但内场沙箱内核为 Linux 5.4（Landlock 必然返回 ENOSYS），若调用方仍把 `applied=True` 设为硬前置，则全候选将无分退出。"
+                                ),
+                                remediation="在 L2 核查上游调用链确认 `applied=False` 时不会触发 fail-closed 退出，或按《返修指引》执行 #1 改用 `unshare -Ur` 方案。",
                                 evidence=[f"{rel_f}:{ll_hits[0][0]}"],
                                 track="rollout_rev689",
                             )

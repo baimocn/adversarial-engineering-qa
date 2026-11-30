@@ -177,7 +177,7 @@ def _check_popen_pipe_wait_deadlock(tree: ast.AST, txt: str, rel_py: str) -> lis
                 gate="G3_fault_attribution",
                 check_id="H04",
                 rule="runtime_failure",
-                severity="P1",
+                severity="P0",
                 title=f"函数 `{fn.name}` 在排空管道前先阻塞/轮询等待子进程退出（PIPE 缓冲区阻塞与假超时误判风险）",
                 reason=(
                     f"{rel_py}:{pipe_popen_line} 将子进程 stdout/stderr 接到 PIPE，随后在第 {earliest_wait} 行先执行阻塞/轮询等待"
