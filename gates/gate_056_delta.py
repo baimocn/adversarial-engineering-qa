@@ -1,26 +1,14 @@
 #!/usr/bin/env python3
-"""Gate 1 (0.5.0 -> 0.5.6 Delta, Official B-C03/B-C04 Sources & Dependency Closure Gate, v4.2):
-Strictly aligned with verbatim official `current-standard-policy.md`, `platform-audit.md` (B-C03/B-C04/B-P02),
-`ICM 构建环境与 Dockerfile 兼容性说明`, and `rev 689` Cases 2/3/4:
+"""Gate 1 (0.5.0 -> 0.5.6 Delta, Official B-C03/B-C04 Sources & Dependency Closure Gate, v4.3):
+Strictly aligned with verbatim official `current-standard-policy.md`, `delivery-contract-review.md`,
+`platform-audit.md` (B-C03/B-C04/B-P02), `ICM`, and `rev 689` Cases 2/3/4.
 
-1. Reward protocol (`H04` / `F07` / `CS03`):
-   - Active `workspace/` formal verifier dual-write (real write context only, never anti-cheat regex lists) -> P0.
-   - Same-directory `reward.json` + `reward.txt` in active `workspace/` -> P0; in historical archives
-     (`expert_evidence/` / `optimization_evidence/`) -> P1 advisory (noting official rule: historical bad
-     records do not automatically fail current run unless selected, while 0.5.6 flags dual outputs).
-   - Multi-key `reward.json` in `workspace/` -> P1 (static allows auxiliary keys if main `reward` numeric;
-     rollout rev 689 requires single key `{"reward": v}`).
-2. Waiver prerequisite backfire (`CS03`) & adopted method `provenance.json` (`QA21`, NOT B-C01!).
-3. Dependency lock & official source rules (`H03` / `B-C03` / `B-C04`):
-   - PEP-503 normalized `requirements*.txt` vs `constraints*.txt` exact pin conflict -> P0 (B-P15).
-   - Offline `file:` apt repo: `debs/Packages` vs Dockerfile `apt-get install pkg=ver` match -> P0 (Case 4 / B-P14);
-     missing `InRelease`/`Release.gpg` -> P1; bypassing signature verification via `trusted=yes` /
-     `AllowInsecureRepositories` / `--no-check-certificate` -> P1 (explicitly banned by B-P02 & ICM!).
-   - B-C03: Third-party PPA (`ppa:`) -> P0; unofficial mirror domains (tsinghua/aliyun/ustc/douban/etc.) -> P1
-     (requires platform-approved exception if used).
-   - B-C04: Actual `npm install`/`npm ci` usage without setting `https://bnpm.byted.org` -> P0.
-4. Data asset integrity (`F07` / Case 3): Detect empty Git LFS pointer files masquerading as real weights/data -> P0.
-5. Security hygiene (`QA20` / ICM): Hardcoded real secrets -> P0; `chmod 777` / `curl | sh` -> P1.
+Dual-track separation (v4.3):
+- `track="static_056"`: Official 0.5.6-current.1 L0 + Project Required rules (`H04` active reward protocol,
+  `QA21` provenance, `B-P15`/`B-P14`/`H03` dependency lock & transitive closure, `B-C03`/`B-C04` official sources,
+  `F07` data assets & Git LFS pointers, `QA20` hardcoded secrets).
+- `track="rollout_rev689"`: Innerfield build/rollout advisories (`B-P02` trusted=yes / InRelease, multi-key
+  `reward.json`, historical superseded dual-reward hygiene, `chmod 777`, `curl | sh`).
 """
 from __future__ import annotations
 
@@ -35,6 +23,18 @@ LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
 ASSET_SUFFIXES = {
     ".pt", ".pth", ".ckpt", ".bin", ".safetensors", ".onnx", ".h5", ".hdf5",
     ".npy", ".npz", ".parquet", ".pkl", ".pickle", ".dat", ".tar", ".gz", ".zip", ".model",
+}
+DATA_ENTITY_SUFFIXES = ASSET_SUFFIXES | {
+    ".csv", ".tsv", ".jsonl", ".wav", ".flac", ".png", ".jpg", ".jpeg", ".tif", ".nii", ".edf", ".mat", ".arrow", ".feather",
+}
+HIGH_FANOUT_PY_PKGS = {
+    "torch", "torchvision", "torchaudio", "torch-geometric", "scikit-learn", "sklearn",
+    "matplotlib", "scipy", "pandas", "hydra-core", "omegaconf", "transformers",
+    "tensorflow", "jax", "pytorch-lightning", "lightning", "timm", "diffusers", "datasets",
+}
+APT_IGNORE_TOKENS = {
+    "apt-get", "apt", "install", "update", "upgrade", "dist-upgrade", "autoremove", "clean",
+    "true", "false", "echo", "rm", "mkdir", "chmod", "chown", "ln", "mv", "cp", "cd",
 }
 
 
@@ -53,6 +53,24 @@ def _parse_pip_exact_pins(text: str) -> dict[str, tuple[str, int]]:
         if m:
             pins[_norm_pep503(m.group(1))] = (m.group(2), idx)
     return pins
+
+
+def _find_unpinned_pip_specs(text: str) -> list[tuple[int, str]]:
+    """Find non-comment pip requirement entries that lack an exact `==` version pin."""
+    unpinned: list[tuple[int, str]] = []
+    for idx, raw in enumerate(text.splitlines(), start=1):
+        line = raw.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        main_part = line.split(";", 1)[0].split("--", 1)[0].strip()
+        if not main_part:
+            continue
+        # Ignore URLs, local wheel/dir installs, VCS refs with @commit
+        if re.match(r"^(?:https?://|file://|git\+|\./|\.\./|/)", main_part) or " @ " in main_part:
+            continue
+        if "==" not in main_part:
+            unpinned.append((idx, main_part))
+    return unpinned
 
 
 def _extract_reward_json_val(path: Path) -> tuple[float | None, list[str], str | None]:
@@ -119,6 +137,29 @@ def _check_pip_req_constraint_conflicts(bundle: TaskBundle) -> list[GateFinding]
             by_dir.setdefault(p.parent, ([], []))[1].append(p)
 
     for _, (req_files, con_files) in sorted(by_dir.items()):
+        # Check unpinned specs in requirements files (universal 0.5.6 dependency_lock L0!)
+        for rf in req_files:
+            rtxt = bundle.read_text_safe(rf) or ""
+            unpinned = _find_unpinned_pip_specs(rtxt)
+            if unpinned:
+                sample = ", ".join(s for _, s in unpinned[:5])
+                findings.append(
+                    GateFinding(
+                        gate="G1_056_delta",
+                        check_id="H03",
+                        rule="dependency_lock",
+                        severity="P0",
+                        title=f"requirements 存在未精确钉版 (`==`) 的浮动依赖声明 ({len(unpinned)} 项)",
+                        reason=(
+                            f"{bundle.rel(rf)}:{unpinned[0][0]} 含非精确版本限定 `{sample}`；"
+                            "现行标准要求必要 Python 依赖精确锁定版本，不得使用 `>=`/`~=` 或无版本裸包名冒充可复现。"
+                        ),
+                        remediation=f"将 {bundle.rel(rf)} 中所有必要依赖改为精确 `==` 版本并配齐传递依赖锁。",
+                        evidence=[f"{bundle.rel(rf)}:{unpinned[0][0]}"],
+                        track="static_056",
+                    )
+                )
+
         if not req_files or not con_files:
             continue
         con_pins: dict[str, tuple[str, Path, int]] = {}
@@ -146,8 +187,119 @@ def _check_pip_req_constraint_conflicts(bundle: TaskBundle) -> list[GateFinding]
                                 ),
                                 remediation=f"统一 {bundle.rel(rf)} 与 {bundle.rel(cf)} 中 `{pkg}` 的精确版本号。",
                                 evidence=[f"{bundle.rel(rf)}:{rln}", f"{bundle.rel(cf)}:{cln}"],
+                                track="static_056",
                             )
                         )
+    return findings
+
+
+def _check_dockerfile_dependency_lock_completeness(bundle: TaskBundle, df: Path, df_text: str) -> list[GateFinding]:
+    """Universal 0.5.6 dependency_lock checks (task-agnostic):
+    1. Online floating APT (neither offline `file:` nor snapshot archive) running `apt-get install` without `=version`.
+    2. `pip install -r <req>` installing high-fanout scientific packages without `-c <constraints>` or transitive lockfile.
+    """
+    findings: list[GateFinding] = []
+    rel_df = bundle.rel(df)
+    if not rel_df.startswith(bundle.rel_task_root.rstrip("/")):
+        return findings
+
+    has_offline_apt = bool(re.search(r"deb\s+(?:\[[^\]]*\]\s+)?file:", df_text))
+    has_snapshot_apt = bool(re.search(r"snapshot\.(?:debian|ubuntu)\.org", df_text))
+
+    # Join backslash-continued lines for Dockerfile command inspection
+    logical_cmds: list[tuple[int, str]] = []
+    buf = ""
+    start_ln = 1
+    for ln, raw in enumerate(df_text.splitlines(), start=1):
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if not buf:
+            start_ln = ln
+        if s.endswith("\\"):
+            buf += s[:-1] + " "
+            continue
+        buf += s
+        logical_cmds.append((start_ln, buf))
+        buf = ""
+
+    # 1. Floating online apt-get install without `=version`
+    if not has_offline_apt and not has_snapshot_apt:
+        unpinned_apt: list[str] = []
+        first_apt_ln: int | None = None
+        for ln, cmd in logical_cmds:
+            for seg in re.split(r"&&|\|\||;", cmd):
+                m = re.search(r"\bapt(?:-get)?\b[^#]*?\binstall\b(.*)$", seg)
+                if not m:
+                    continue
+                tail = m.group(1)
+                for tok in tail.split():
+                    tok = tok.strip("'\"()")
+                    if not tok or tok.startswith("-") or tok.startswith("$") or "/" in tok or ">" in tok or "<" in tok:
+                        continue
+                    if tok in APT_IGNORE_TOKENS:
+                        continue
+                    if "=" not in tok and re.match(r"^[a-z0-9][a-z0-9+.-]+$", tok):
+                        if first_apt_ln is None:
+                            first_apt_ln = ln
+                        if tok not in unpinned_apt:
+                            unpinned_apt.append(tok)
+        if unpinned_apt and first_apt_ln is not None:
+            findings.append(
+                GateFinding(
+                    gate="G1_056_delta",
+                    check_id="H03",
+                    rule="dependency_lock",
+                    severity="P1",
+                    title=f"Dockerfile 浮动在线 APT 安装未锁定系统包版本（共 {len(unpinned_apt)} 个）",
+                    reason=(
+                        f"{rel_df}:{first_apt_ln} 在浮动在线源上执行 `apt-get install`，未对 "
+                        f"`{', '.join(unpinned_apt[:6])}` 指定 `=version`（亦未使用离线仓库或快照源）；"
+                        "重复构建时系统依赖版本可能漂移，违反 0.5.6 必要依赖固定锁定要求。"
+                    ),
+                    remediation="对必要系统包使用 `pkg=version` 钉版，或改用随包离线 apt 仓库固定系统依赖闭包。",
+                    evidence=[f"{rel_df}:{first_apt_ln}"],
+                    track="static_056",
+                )
+            )
+
+    # 2. Sparse direct-only requirements.txt without transitive lock / constraints
+    df_dir = df.parent
+    has_constraints_in_df = bool(re.search(r"\s(?:-c|--constraint)\s+\S+", df_text))
+    has_no_deps_in_df = "--no-deps" in df_text
+    if not has_constraints_in_df and not has_no_deps_in_df:
+        for ln, cmd in logical_cmds:
+            if not re.search(r"\bpip3?\s+install\b", cmd):
+                continue
+            for m_req in re.finditer(r"(?:-r|--requirement)\s+([^\s;&|]+)", cmd):
+                req_name = Path(m_req.group(1).strip("'\"")).name
+                req_file = df_dir / req_name
+                if not req_file.is_file():
+                    continue
+                rtxt = bundle.read_text_safe(req_file) or ""
+                pins = _parse_pip_exact_pins(rtxt)
+                high_fanout = sorted(set(pins) & HIGH_FANOUT_PY_PKGS)
+                # Heuristic: sparse direct list (<= 10 packages) containing heavy multi-transitive scientific deps
+                if high_fanout and len(pins) <= 10:
+                    findings.append(
+                        GateFinding(
+                            gate="G1_056_delta",
+                            check_id="H03",
+                            rule="dependency_lock",
+                            severity="P1",
+                            title=f"pip 安装仅钉少量直接依赖（{len(pins)} 项）且未消费传递依赖锁/constraints",
+                            reason=(
+                                f"{rel_df}:{ln} 安装 `{bundle.rel(req_file)}`（含 `{', '.join(high_fanout[:4])}` 等高传递扇出依赖，"
+                                f"仅 {len(pins)} 项直接钉版），但未配合 `-c constraints.txt`、`--no-deps` 或完整 lockfile；"
+                                "重构建时传递运行依赖版本可能随 PyPI 漂移（0.5.6 H03/H04 必查项）。"
+                            ),
+                            remediation="生成并在 Dockerfile 中消费包含完整传递运行依赖的 `constraints.txt` 或锁定 `requirements.txt`。",
+                            evidence=[f"{rel_df}:{ln}", f"{bundle.rel(req_file)}:1"],
+                            track="static_056",
+                        )
+                    )
+                    break
+
     return findings
 
 
@@ -209,6 +361,7 @@ def _check_offline_deb_packages_match(bundle: TaskBundle, df: Path, df_text: str
                             ),
                             remediation=f"将 {rel_df}:{start_ln} 的 `{pkg}` 版本对齐离线 Packages 索引，或补入对应 `.deb` 并重建索引。",
                             evidence=[f"{rel_df}:{start_ln}"],
+                            track="static_056",
                         )
                     )
         logical = ""
@@ -243,10 +396,49 @@ def _check_git_lfs_pointers(bundle: TaskBundle) -> list[GateFinding]:
                     title="检测到 Git LFS 空壳指针文件冒充真实模型/数据资产（Case 3 必崩项）",
                     reason=(
                         f"{rel_f} 大小仅 {sz} 字节且内容为 Git LFS 指针文本，并非真实二进制权重或数据实体；"
-                        "《返修指引 rev 689》Case 3 明确要求交付完整资产实体，严禁仅交 Git LFS 指针。"
+                        "交付物必须包含完整资产实体，严禁仅交 Git LFS 指针。"
                     ),
                     remediation="拉取并替换为真实二进制模型/数据文件实体，并核对 SHA-256。",
                     evidence=[f"{rel_f}:1"],
+                    track="static_056",
+                )
+            )
+    return findings
+
+
+def _check_placeholder_hidden_assets(bundle: TaskBundle) -> list[GateFinding]:
+    """Universal 0.5.6 `data_assets` check: if a Verifier hidden/private asset folder carries an
+    injection contract (`inject_contract.json`) yet ships ZERO physical data files alongside it,
+    flag as P1 (`static_056`) so L2 confirms whether required hidden evaluation assets are missing."""
+    findings: list[GateFinding] = []
+    tests_dir = bundle.task_root / "tests"
+    if not tests_dir.is_dir():
+        return findings
+
+    for ic in sorted(tests_dir.rglob("inject_contract.json")):
+        asset_dir = ic.parent
+        real_entities = [
+            p
+            for p in asset_dir.rglob("*")
+            if p.is_file()
+            and p.suffix.lower() in DATA_ENTITY_SUFFIXES
+            and not re.match(r"^(?:readme|anchor|inject_contract|manifest|checksum|sha256)", p.name, re.IGNORECASE)
+        ]
+        if not real_entities:
+            findings.append(
+                GateFinding(
+                    gate="G1_056_delta",
+                    check_id="F07",
+                    rule="data_assets",
+                    severity="P1",
+                    title="私有评分资产目录仅含注入契约声明、未检出真实数据实体文件",
+                    reason=(
+                        f"{bundle.rel(asset_dir)} 包含 `{ic.name}` 注入声明，但目录内未发现任何真实数据实体文件；"
+                        "按现行 0.5.6 `data_assets` 规范，若缺少平台侧独立可核托管凭据，独立构建评分将因缺数据无法完成。"
+                    ),
+                    remediation="核实是否需将真实私有测试数据实体随包打入镜像，或确认平台存在正式可核验的受控注入渠道。",
+                    evidence=[f"{bundle.rel(ic)}:1"],
+                    track="static_056",
                 )
             )
     return findings
@@ -282,6 +474,7 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                         reason=f"{rel_j} 存在协议缺陷：{j_err}",
                         remediation="确保正式 reward.json 为合法有限数值对象（历史非选中目录如已废弃请标明或清理）。",
                         evidence=[f"{rel_j}:1"],
+                        track="rollout_rev689" if is_hist_j else "static_056",
                     )
                 )
             elif len(j_keys) > 1 and "workspace/" in rel_j:
@@ -293,11 +486,12 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                         severity="P1",
                         title="workspace 内 reward.json 含多余顶层键（内场终检要求单键值）",
                         reason=(
-                            f"{rel_j} 含多个顶层键 {j_keys}；虽然静态标准允许含主 reward 键的 JSON，"
-                            "但《返修指引 rev 689》执行 #4 明确要求仅写入单键值 `{\"reward\": value}`。"
+                            f"{rel_j} 含多个顶层键 {j_keys}；虽然静态 0.5.6 允许含主 reward 键的 JSON，"
+                            "但《返修指引 rev 689》执行 #4 要求仅写入单键值 `{\"reward\": value}`。"
                         ),
                         remediation="在不破坏题面承诺的前提下，将正式 reward.json 收敛为单键值，辅助诊断移至独立文件。",
                         evidence=[f"{rel_j}:1"],
+                        track="rollout_rev689",
                     )
                 )
 
@@ -316,6 +510,7 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                         reason=f"{rel_t} 存在协议缺陷：{t_err}",
                         remediation="确保 reward.txt 仅包含单行有限浮点数。",
                         evidence=[f"{rel_t}:1"],
+                        track="rollout_rev689" if is_hist_t else "static_056",
                     )
                 )
 
@@ -328,21 +523,35 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                 or rel_j.startswith("optimization_evidence/")
                 or any(tag in rel_j for tag in ("historical", "repair", "nop_trial", "nop_full"))
             )
-            if diff > 1e-12:
+            is_explicitly_archived = any(
+                tag in rel_j.lower() for tag in ("superseded", "historical", "/repair/", "_old")
+            )
+            # Check sibling metadata marking a historical trial as explicitly superseded/archived
+            if is_hist and not is_explicitly_archived:
+                for sib_name in ("verdict.json", "result.json", "README.md"):
+                    for cand_dir in (dpath, dpath.parent):
+                        sib = cand_dir / sib_name
+                        sib_txt = bundle.read_text_safe(sib) or ""
+                        if re.search(r"superseded|non-formal|非正式|历史归档|已替代|historical_record", sib_txt, re.IGNORECASE):
+                            is_explicitly_archived = True
+                            break
+
+            # Use 1e-4 tolerance to avoid flagging normal %.6f decimal rounding as numerical disagreement
+            if diff > 1e-4:
                 findings.append(
                     GateFinding(
                         gate="G1_056_delta",
                         check_id="H04",
                         rule="reward_protocol",
-                        severity="P1" if (is_hist and diff <= 1e-5) else ("P1" if is_hist else "P0"),
-                        title="同目录双 reward 文件数值不一致（0.5.6 唯一主分审计项）",
+                        severity="P1" if is_hist else "P0",
+                        title="同目录双 reward 文件数值实质不一致（0.5.6 唯一主分审计项）",
                         reason=(
                             f"目录 {bundle.rel(dpath)} 下同时存在 reward.json ({j_val!r}) 与 "
-                            f"reward.txt ({t_val!r})，绝对差 {diff:.3e} > 1e-12。"
-                            + ("（位于历史归档目录：按官方规范，若该目录为当前选定证据则会触发 H04 阻断，否则请核验归档权威关系。）" if is_hist else "")
+                            f"reward.txt ({t_val!r})，绝对差 {diff:.3e} > 1e-4。"
                         ),
                         remediation="核实权威主分文件并移除冗余失效侧文件（严禁伪造未运行分数）。",
                         evidence=[f"{rel_j}:1", f"{rel_t}:1"],
+                        track="rollout_rev689" if is_explicitly_archived else "static_056",
                     )
                 )
             else:
@@ -351,14 +560,15 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                         gate="G1_056_delta",
                         check_id="CS03" if is_hist else "H04",
                         rule="reward_protocol",
-                        severity="P1" if is_hist else "P0",
+                        severity=("P2" if is_explicitly_archived else "P1") if is_hist else "P0",
                         title="同目录并存 reward.json 与 reward.txt（双正式落点风险）",
                         reason=(
-                            f"目录 {bundle.rel(dpath)} 同时包含 reward.json 与 reward.txt（数值一致），"
-                            "现行标准要求同次正式运行只输出一种正式 reward 文件（0.5.6 曾对历史双落点报 `historical.reward.dual_output`）。"
+                            f"目录 {bundle.rel(dpath)} 同时包含 reward.json 与 reward.txt（数值在 1e-4 容差内一致），"
+                            "现行标准要求同次正式运行只输出一种正式 reward 文件。"
                         ),
-                        remediation="核实权威读取文件并移除同目录冗余的另一格式文件。",
+                        remediation="核实权威读取文件并在非归档目录中移除冗余格式文件（历史归档目录需显式标注非正式/已替代）。",
                         evidence=[f"{rel_j}:1", f"{rel_t}:1"],
+                        track="rollout_rev689" if is_explicitly_archived else "static_056",
                     )
                 )
 
@@ -399,6 +609,7 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                     ),
                     remediation="统一 tests/ 仅写出单一正式奖励文件（推荐单键值 /logs/verifier/reward.json），仅在启动清理阶段删除旧文件。",
                     evidence=writes_json[:2] + writes_txt[:2],
+                    track="static_056",
                 )
             )
 
@@ -426,10 +637,11 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                 ),
                 remediation="核验当前协议与已交校准轨迹是否同协议绑定；若已有现行协议实跑证据，请清理过时豁免字段。",
                 evidence=waiver_hits[:5],
+                track="static_056",
             )
         )
 
-    # 3. Adopted method provenance binding (`QA21 / artifact_binding`, NOT B-C01!)
+    # 3. Adopted method provenance binding (`QA21 / artifact_binding`)
     supp_dirs = [
         bundle.task_root / "paper_reproduction" / "supplement",
         bundle.source_root / "paper_reproduction" / "supplement",
@@ -467,14 +679,16 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                         ),
                         remediation="补充 adopted_method/provenance.json，如实绑定采用方法的来源轮次、代码哈希与验证证据。",
                         evidence=[adopted_ev or bundle.rel(sdir)],
+                        track="static_056",
                     )
                 )
 
-    # 4. Python requirements vs constraints conflict + Git LFS empty pointers
+    # 4. Python requirements vs constraints conflict, unpinned specs, Git LFS pointers, placeholder hidden assets
     findings.extend(_check_pip_req_constraint_conflicts(bundle))
     findings.extend(_check_git_lfs_pointers(bundle))
+    findings.extend(_check_placeholder_hidden_assets(bundle))
 
-    # 5. Dockerfile official sources (B-C03 / B-C04), offline APT integrity (B-P02 / Case 2 & 4), security hygiene
+    # 5. Dockerfile official sources (B-C03 / B-C04), dependency lock completeness, offline APT integrity, security hygiene
     for df in bundle.files:
         if df.name != "Dockerfile" and not df.name.endswith(".Dockerfile"):
             continue
@@ -483,7 +697,10 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
             continue
         rel_df = bundle.rel(df)
 
-        # B-P02 & ICM: Warn on disabling APT/TLS signature verification (`trusted=yes` / `AllowInsecureRepositories` / `--no-check-certificate`)
+        # Universal 0.5.6 dependency lock completeness (apt + transitive pip)
+        findings.extend(_check_dockerfile_dependency_lock_completeness(bundle, df, txt))
+
+        # B-P02 & ICM (rollout_rev689 track): Disabling APT/TLS signature verification
         insecure_hits = [
             h
             for h in find_regex_lines(
@@ -506,6 +723,7 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                     ),
                     remediation="保留签名/TLS 校验；离线 APT 仓库应随包交付原签名 InRelease 文件并校验（见 rev 689 Case 2）。",
                     evidence=[f"{rel_df}:{insecure_hits[0][0]}"],
+                    track="rollout_rev689",
                 )
             )
 
@@ -526,11 +744,12 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                         ),
                         remediation="在离线 apt 仓库目录补齐 `InRelease`（或完整校验清单），避免使用 `trusted=yes` 绕过签名。",
                         evidence=[f"{rel_df}:{local_apt_hits[0][0]}"],
+                        track="rollout_rev689",
                     )
                 )
             findings.extend(_check_offline_deb_packages_match(bundle, df, txt))
 
-        # B-C03: Third-party PPA (P0) & unofficial Chinese mirror domains (P1 unless approved)
+        # B-C03: Third-party PPA (P0, static_056) & unofficial mirror domains (P1, static_056)
         ppa_hits = [
             h
             for h in find_regex_lines(txt, r"add-apt-repository\s+.*ppa:|ppa\.launchpad(?:content)?\.net")
@@ -547,6 +766,7 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                     reason=f"{rel_df}:{ppa_hits[0][0]} 使用了第三方 PPA (`{ppa_hits[0][1]}`)，违反 B-C03 官方包源延续必需规则。",
                     remediation="移除第三方 PPA，改用发行版官方源或经批准的离线依赖闭包。",
                     evidence=[f"{rel_df}:{ppa_hits[0][0]}"],
+                    track="static_056",
                 )
             )
 
@@ -573,6 +793,7 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                     ),
                     remediation="恢复发行版/PyPI 生态官方源（或改为同版本离线依赖包，切勿借换源删除版本锁或校验）。",
                     evidence=[f"{rel_df}:{mirror_hits[0][0]}"],
+                    track="static_056",
                 )
             )
 
@@ -596,10 +817,11 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                     ),
                     remediation="在执行 npm 安装前添加 `npm config set registry https://bnpm.byted.org` 或等效 `.npmrc` 配置。",
                     evidence=[f"{rel_df}:{npm_install_hits[0][0]}"],
+                    track="static_056",
                 )
             )
 
-        # chmod 777 & curl|sh (P1 per ICM)
+        # chmod 777 & curl|sh (P1 rollout_rev689 per ICM)
         c777 = [h for h in find_regex_lines(txt, r"\bchmod\b.*\b0?777\b") if not h[1].startswith("#")]
         if c777:
             findings.append(
@@ -612,6 +834,7 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                     reason=f"{rel_df}:{c777[0][0]} 出现 `chmod 777`，ICM 明确禁止以统一 chmod 777 兜底权限问题。",
                     remediation="按具体文件、运行用户和读写需求精确赋权（如 `chmod 755` / `chmod 644`）。",
                     evidence=[f"{rel_df}:{c777[0][0]}"],
+                    track="rollout_rev689",
                 )
             )
 
@@ -629,10 +852,11 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                     reason=f"{rel_df}:{pipe_sh[0][0]} 直接管道执行远端脚本，不可复现且内场网络受限时易失败。",
                     remediation="改为离线固定哈希安装包或发行版锁定包。",
                     evidence=[f"{rel_df}:{pipe_sh[0][0]}"],
+                    track="rollout_rev689",
                 )
             )
 
-    # 6. Secret/credential leak scan in workspace/harbor_task (P0)
+    # 6. Secret/credential leak scan in workspace/harbor_task (P0, static_056)
     secret_rx = re.compile(r"\b(?:AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9]{24,}|hf_[A-Za-z0-9]{25,})\b")
     if bundle.task_root.is_dir():
         for f in sorted(bundle.task_root.rglob("*")):
@@ -653,6 +877,7 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                         reason=f"{bundle.rel(f)}:{shits[0][0]} 匹配高危密钥前缀模式，交付物严禁包含任何凭据明文。",
                         remediation="立即清除硬编码密钥并轮换已泄漏凭据。",
                         evidence=[f"{bundle.rel(f)}:{shits[0][0]}"],
+                        track="static_056",
                     )
                 )
 

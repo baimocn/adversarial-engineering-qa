@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Unified L0 + L1 Gate Runner for AutoResearch Task Bundles.
+"""Unified L0 + L1 Dual-Track Gate Runner for AutoResearch Task Bundles (v4.3).
+
+Outputs separated verdicts for:
+- `static_056`: Official 0.5.6-current.1 L0 + Project Required rules (`G01`/`G03`/`B-C03`/`B-C04`).
+- `rollout_rev689`: Innerfield build & Linux 5.4 rollout readiness (`rev 689` / ICM).
 
 Usage:
   python3 gates/run_all_gates.py <task_zip_or_dir> [--out-dir <dir>] [--keep-prepared]
@@ -28,24 +32,44 @@ from gate_replica_sync import run_gate_replica_sync
 from gate_rollout_rev689 import run_gate_rollout_rev689
 
 
+def _verdict_for_counts(counts: dict[str, int]) -> str:
+    if counts.get("P0", 0) > 0:
+        return "FAIL_BLOCKING"
+    if counts.get("P1", 0) > 0:
+        return "WARN_HIGH_RISK"
+    return "PASS_DETERMINISTIC_GATES"
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     counts = report["severity_counts"]
+    s056 = report["static_056_counts"]
+    r689 = report["rollout_rev689_counts"]
     lines = [
         f"# AutoResearch 深度质检硬闸门报告 — `{report['bundle_name']}`",
         "",
-        f"- **综合结论**: **{report['gate_verdict']}**",
+        f"- **综合结论**: **{report['gate_verdict']}**（总计 `P0={counts['P0']}` | `P1={counts['P1']}` | `P2={counts['P2']}`）",
+        f"- **轨道一 · 0.5.6 静态验收 (`static_056`)**: **{report['static_056_verdict']}** (`P0={s056['P0']}` | `P1={s056['P1']}` | `P2={s056['P2']}`)",
+        f"- **轨道二 · 内场构建与 Linux 5.4 终检 (`rollout_rev689`)**: **{report['rollout_rev689_verdict']}** (`P0={r689['P0']}` | `P1={r689['P1']}` | `P2={r689['P2']}`)",
         f"- **输入路径**: `{report['input_path']}`",
         f"- **SHA-256**: `{report.get('bundle_sha256') or 'directory-input'}`",
-        f"- **分级统计**: `P0 阻断={counts['P0']}` | `P1 高危={counts['P1']}` | `P2 建议={counts['P2']}`",
-        f"- **待进入 L2 强模型对抗精审的拒绝分支数**: `{len(report.get('contract_surface', {}).get('verifier_rejection_branches', []))}`",
+        f"- **待进入 L2 分域对抗精审的拒绝分支数**: `{len(report.get('contract_surface', {}).get('verifier_rejection_branches', []))}`",
         "",
     ]
-    if not report["findings"]:
-        lines.append("> L0 官方静态内层与 L1 五大外置硬闸门全部通过（0 项告警）。请继续执行 L2 强模型语义对抗精审。")
-    else:
-        lines.append("## 检出隐患清单")
+
+    static_list = [f for f in report["findings"] if f.get("track", "static_056") == "static_056"]
+    rollout_list = [f for f in report["findings"] if f.get("track") == "rollout_rev689"]
+
+    for sec_title, items in [
+        ("## 轨道一：0.5.6 静态验收必检隐患 (`static_056`)", static_list),
+        ("## 轨道二：内场构建与 Linux 5.4 终检预警 (`rollout_rev689`)", rollout_list),
+    ]:
+        lines.append(sec_title)
         lines.append("")
-        for idx, f in enumerate(report["findings"], start=1):
+        if not items:
+            lines.append("> 本轨道 0 项确定性告警。")
+            lines.append("")
+            continue
+        for idx, f in enumerate(items, start=1):
             ev = "；".join(f"`{e}`" for e in f.get("evidence", [])) or "见包根目录"
             lines.extend(
                 [
@@ -80,29 +104,35 @@ def audit_single_bundle(input_path: Path, out_dir: Path, keep_prepared: bool = F
 
         all_findings: list[GateFinding] = [*l0_findings, *g1, *g2, *g3, *g4, *g5]
         sev_rank = {"P0": 0, "P1": 1, "P2": 2}
-        all_findings.sort(key=lambda x: (sev_rank.get(x.severity, 9), x.gate, x.check_id))
+        track_rank = {"static_056": 0, "rollout_rev689": 1}
+        all_findings.sort(key=lambda x: (track_rank.get(x.track, 9), sev_rank.get(x.severity, 9), x.gate, x.check_id))
 
         counts = {"P0": 0, "P1": 0, "P2": 0}
+        s056_counts = {"P0": 0, "P1": 0, "P2": 0}
+        r689_counts = {"P0": 0, "P1": 0, "P2": 0}
         for f in all_findings:
             counts[f.severity] = counts.get(f.severity, 0) + 1
-
-        if counts["P0"] > 0:
-            verdict = "FAIL_BLOCKING"
-        elif counts["P1"] > 0:
-            verdict = "WARN_HIGH_RISK"
-        else:
-            verdict = "PASS_DETERMINISTIC_GATES"
+            if f.track == "rollout_rev689":
+                r689_counts[f.severity] = r689_counts.get(f.severity, 0) + 1
+            else:
+                s056_counts[f.severity] = s056_counts.get(f.severity, 0) + 1
 
         report: dict[str, Any] = {
-            "schema_version": "4.0.0",
+            "schema_version": "4.3.0",
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "bundle_name": input_path.name,
             "input_path": str(input_path),
             "bundle_sha256": sha256_file(input_path) if input_path.is_file() else None,
-            "gate_verdict": verdict,
+            "gate_verdict": _verdict_for_counts(counts),
             "severity_counts": counts,
+            "static_056_verdict": _verdict_for_counts(s056_counts),
+            "static_056_counts": s056_counts,
+            "rollout_rev689_verdict": _verdict_for_counts(r689_counts),
+            "rollout_rev689_counts": r689_counts,
             "l0_official_meta": l0_meta,
             "findings": [f.to_dict() for f in all_findings],
+            "static_056_findings": [f.to_dict() for f in all_findings if f.track != "rollout_rev689"],
+            "rollout_rev689_findings": [f.to_dict() for f in all_findings if f.track == "rollout_rev689"],
             "contract_surface": contract_surface,
         }
         if keep_prepared and prepared_root is not None:
@@ -136,6 +166,10 @@ def main(argv: list[str] | None = None) -> int:
         "bundle": rep["bundle_name"],
         "verdict": rep["gate_verdict"],
         "counts": rep["severity_counts"],
+        "static_056_verdict": rep["static_056_verdict"],
+        "static_056_counts": rep["static_056_counts"],
+        "rollout_rev689_verdict": rep["rollout_rev689_verdict"],
+        "rollout_rev689_counts": rep["rollout_rev689_counts"],
         "report_json": str((args.out_dir / "qa_gate_report.json").resolve()),
         "report_md": str((args.out_dir / "qa_gate_report.md").resolve()),
     }

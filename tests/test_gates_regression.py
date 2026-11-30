@@ -34,7 +34,7 @@ def _make_minimal_bundle(root: Path) -> Path:
         encoding="utf-8",
     )
     (ht / "instruction.md").write_text(
-        "# Task\nWrite `/workspace/solution/model.py`. Do not put `secret` in a file's name. Limit: 500 characters.\n",
+        "# Task\nWrite `/workspace/solution/model.py`. Do not put `secret` in a file's name. Limit: 500 characters. Disk: 32 GiB.\n",
         encoding="utf-8",
     )
     (ht / "environment" / "Dockerfile").write_text(
@@ -202,7 +202,7 @@ except InfraError:
             titles = " | ".join(f.title for f in findings)
             self.assertIn("CRLF", titles)
             self.assertIn("嵌套函数", titles)
-            self.assertIn("管道缓冲区死锁", titles)
+            self.assertIn("PIPE 缓冲区阻塞", titles)
             self.assertIn("写入 0.0", titles)
 
     def test_oracle_private_path_and_cli_flag_mismatch(self) -> None:
@@ -283,6 +283,164 @@ except InfraError:
             self.assertTrue(any("关闭签名" in t and f.severity == "P1" for t, f in by_title.items()))
             self.assertTrue(any("非官方镜像源" in t and f.severity == "P1" for t, f in by_title.items()))
             self.assertTrue(any("gpu_types" in t and f.severity == "P1" for t, f in by_title.items()))
+
+    def test_v43_dual_track_separation_and_l2_targets(self) -> None:
+        """Verify rollout_rev689 advisories do NOT pollute static_056 verdict, and l2_audit_targets covers all 4 modules."""
+        from run_all_gates import audit_single_bundle
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ht = _make_minimal_bundle(root)
+            (ht / "environment" / "starter").mkdir(parents=True)
+            (ht / "environment" / "starter" / "train.py").write_text("print('start')\n", encoding="utf-8")
+            (ht / "environment" / "public_eval").mkdir(parents=True)
+            (ht / "environment" / "public_eval" / "eval_dev.py").write_text("print('ok')\n", encoding="utf-8")
+            (root / "expert_evidence" / "best_method").mkdir(parents=True)
+            (root / "expert_evidence" / "best_method" / "train.py").write_text("print('best')\n", encoding="utf-8")
+            (root / "optimization_evidence").mkdir(parents=True)
+            (root / "optimization_evidence" / "summary.json").write_text("{}\n", encoding="utf-8")
+            # Valid Harbor task.toml + ONLY rollout_rev689 P1 warnings: CUDA 11.8 + gpus=0 CPU spec + 3σ text
+            (ht / "task.toml").write_text(
+                '[agent]\ntimeout_sec = 3600\n'
+                '[environment]\nbuild_timeout_sec = 600\n'
+                '[verifier]\ntimeout_sec = 600\nenvironment_mode = "separate"\n'
+                '[verifier.environment]\ngpus = 0\ncpus = 8\nmemory_mb = 16384\n',
+                encoding="utf-8",
+            )
+            (ht / "tests" / "Dockerfile").write_text(
+                "FROM python:3.11-slim\nCOPY grader.py /tests/grader.py\nCOPY test.sh /tests/test.sh\n",
+                encoding="utf-8",
+            )
+            (ht / "instruction.md").write_text(
+                "# Molecule Task\nWrite `/workspace/solution/model.py`. Disk: 20 GiB. Must exceed 3σ.\n",
+                encoding="utf-8",
+            )
+            (ht / "environment" / "Dockerfile").write_text(
+                "FROM nvidia/cuda:11.8.0-devel-ubuntu22.04\nCOPY starter/ /workspace/starter/\n",
+                encoding="utf-8",
+            )
+            rep = audit_single_bundle(root, root / "_out")
+            self.assertEqual(rep["static_056_verdict"], "PASS_DETERMINISTIC_GATES", msg=rep["static_056_findings"])
+            self.assertEqual(rep["rollout_rev689_verdict"], "WARN_HIGH_RISK")
+            targets = rep["contract_surface"]["l2_audit_targets"]
+            self.assertTrue(any("eval_dev.py" in p for p in targets["m2_contract_and_dev"]))
+            self.assertTrue(any("best_method/train.py" in p for p in targets["m4_oracle_and_lineage"]))
+
+    def test_v43_unseen_synthetic_domain_general_invariants_and_anti_fp(self) -> None:
+        """Brand-new unseen molecular-property task verifying ALL v4.3 general static rules & anti-FP guards."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ht = _make_minimal_bundle(root)
+            # Remove disk budget from instruction.md -> should trigger QA15 static_056 P1
+            (ht / "instruction.md").write_text(
+                "# Molecular Property Prediction\nWrite `/workspace/solution/model.py`.\n",
+                encoding="utf-8",
+            )
+            # Floating apt + sparse direct pip + unpinned requirements
+            (ht / "environment" / "Dockerfile").write_text(
+                "FROM python:3.11-slim\n"
+                "RUN apt-get update && apt-get install -y libopenblas-dev gcc\n"
+                "COPY requirements.txt /tmp/requirements.txt\n"
+                "RUN pip install -r /tmp/requirements.txt\n",
+                encoding="utf-8",
+            )
+            (ht / "environment" / "requirements.txt").write_text(
+                "torch==2.4.0\nrdkit>=2023.9.1\n",
+                encoding="utf-8",
+            )
+            # Placeholder hidden_assets with inject_contract.json and ZERO real data files
+            (ht / "tests" / "hidden_assets").mkdir(parents=True)
+            (ht / "tests" / "hidden_assets" / "inject_contract.json").write_text('{"mode": "inject"}\n', encoding="utf-8")
+            # Dual reward within 1e-4 rounding tolerance -> must NOT claim numerical disagreement
+            ev = root / "expert_evidence" / "trial_old_superseded"
+            ev.mkdir(parents=True)
+            (ev / "reward.json").write_text('{"reward": 0.12345678}\n', encoding="utf-8")
+            (ev / "reward.txt").write_text("0.123457\n", encoding="utf-8")
+
+            # Verifier testing:
+            # (1) nested def inside for-loop called before def -> P0
+            # (2) Popen(PIPE)+while poll() before communicate() -> P1
+            # (3) Safe Drainer & single-pipe readline() -> ZERO FP!
+            # (4) mkdtemp() + nobody WITHOUT chmod -> P1; WITH chmod -> ZERO FP!
+            # (5) Mixed -1 and -10 penalties + non-numeric error sentinel -> P1
+            (ht / "tests" / "grader.py").write_text(
+                """import json, math, os, pathlib, subprocess, tempfile, time
+
+def check_loop_scope(items):
+    for x in items:
+        if x > 0:
+            v = _late_fn(x)
+        def _late_fn(y):
+            return y + 1
+
+def bad_poll_before_comm():
+    p = subprocess.Popen(["echo", "x"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    while p.poll() is None:
+        time.sleep(0.05)
+    return p.communicate()
+
+def safe_drainer_child():
+    p = subprocess.Popen(["echo", "x"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _d = _Drainer(p.stdout)
+    p.wait(timeout=5)
+
+def safe_proto_stream(logf):
+    p = subprocess.Popen(["echo", "x"], stdout=subprocess.PIPE, stderr=logf)
+    line = p.stdout.readline()
+    p.wait(timeout=5)
+    return line
+
+def bad_mkdtemp_nobody():
+    parent = tempfile.mkdtemp(prefix="chem_")
+    subprocess.Popen(["true"], cwd=parent, user="nobody")
+
+def safe_mkdtemp_nobody():
+    parent = tempfile.mkdtemp(prefix="chem_ok_")
+    os.chmod(parent, 0o755)
+    subprocess.Popen(["true"], cwd=parent, user="nobody")
+
+def score_paths(args, ok):
+    if not ok:
+        write_reward(args.out, -10.0)
+        write_reward(args.out, -1.0)
+        json.dump({"error": "infra_failed"}, args.out)
+    assert pathlib.Path('/workspace/solution/model.py').is_file()
+    assert math.isfinite(0.5)
+    open('/logs/verifier/reward.json', 'w').write(json.dumps({'reward': 0.5}))
+""",
+                encoding="utf-8",
+            )
+            # test.sh missing stale reward cleanup
+            (ht / "tests" / "test.sh").write_text(
+                "#!/usr/bin/env bash\nset -euo pipefail\npython3 /tests/grader.py /logs/verifier/reward.json\n",
+                encoding="utf-8",
+            )
+
+            b = load_bundle(root)
+            f1 = run_gate_056_delta(b)
+            f2, _ = run_gate_contract_surface(b)
+            f3 = run_gate_fault_attribution(b)
+            all_titles = [f.title for f in [*f1, *f2, *f3]]
+            joined = " | ".join(all_titles)
+
+            # Assert all new general catches fire
+            self.assertIn("浮动在线 APT", joined)
+            self.assertIn("未精确钉版", joined)
+            self.assertIn("传递依赖锁", joined)
+            self.assertIn("仅含注入契约声明", joined)
+            self.assertIn("磁盘容量声明", joined)
+            self.assertIn("局部嵌套函数 `_late_fn`", joined)
+            self.assertIn("函数 `bad_poll_before_comm`", joined)
+            self.assertIn("函数 `bad_mkdtemp_nobody`", joined)
+            self.assertIn("混用 `-1` 与 `-10`", joined)
+            self.assertIn("非数值 error 哨兵", joined)
+            self.assertIn("未先清理既有正式 reward", joined)
+
+            # Assert ZERO false positives on safe siblings & rounding tolerance
+            self.assertNotIn("safe_drainer_child", joined)
+            self.assertNotIn("safe_proto_stream", joined)
+            self.assertNotIn("safe_mkdtemp_nobody", joined)
+            self.assertNotIn("数值实质不一致", joined)
 
 
 if __name__ == "__main__":

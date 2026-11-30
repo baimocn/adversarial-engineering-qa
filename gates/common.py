@@ -30,6 +30,7 @@ class GateFinding:
     remediation: str
     evidence: list[str] = field(default_factory=list)
     responsibility: str = "author"
+    track: str = "static_056"  # "static_056" (0.5.6 L0 + project required) | "rollout_rev689" (innerfield build/rollout)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

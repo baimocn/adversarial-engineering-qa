@@ -1,58 +1,124 @@
-# L2 强模型对抗精审标准提示词模板（严禁路由给弱小模型）
+# L2 四模块闭环深度语义对抗精审协议（v4.3 · 严格对齐官方 0.5.6 六组 + 合同六组）
 
-> **模型等级硬门禁**：执行本协议的 Agent 必须使用主力推理模型（`inherit` 或 `pro`），**严禁使用 `flash_lite` 等轻量小模型**。小模型在名词作用域（如 `file` vs `directory`、`character` vs `byte`）与跨文件数值链推演上存在系统性漏检。
+> **核心原则（反过拟合 & 反幻觉 & 双轨分离）**：
+> 1. **双轨分离不混判**：优先聚焦轨道一 **`static_056`**（官方 `0.5.6-current.1` L0 + 3 项项目必需：`G01/G03/B-C03·C04`）；轨道二 **`rollout_rev689`**（`CUDA != 12.2`、纯 CPU 锁核、题面 `3σ`、`reward.json` 多键、`snapshot.debian.org` 等内场构建/Linux 5.4 预警）单独归档，**绝不让 `rollout_rev689` 预警项占用主审查轮数或混淆 `static_056_decision`**。
+> 2. **强制反证防幻觉铁律**：
+>    - 凡准备上报「题面/Starter 未披露 X」的缺陷，**必须先对 `instruction.md` 与 `environment/starter/` 执行字面检索（`grep`）确认 0 命中**，严禁仅凭速读印象臆断未披露；
+>    - 凡准备上报代码/库 API/依赖/权限缺陷，**必须核对实际代码行号、上下文及同目录 `requirements*.txt` / `Dockerfile` 原文**；
+>    - 若经核查 L1 某条静态告警实际不成立（如存在并发排空线程），请记录为低级别辟谣说明，切勿盲目复读。
+> 3. **模型等级建议**：推荐主力强模型执行全量精审；若在轻量/小模型下执行，强烈建议按下方 **M1–M4 四模块分治并审**，消除单上下文注意力稀释与随机漏检。
+
+---
 
 ## 输入上下文准备
-在启动 L2 精审前，必须先运行 `gates/run_all_gates.py --keep-prepared` 取得：
-1. `qa_gate_report.json`（L0 + L1 确定性发现）；
-2. `contract_surface.json`（`V_public` 公开拷贝清单 + `tests/` AST 拒绝分支清单）；
-3. 完整原文阅读：`workspace/harbor_task/instruction.md`、`workspace/harbor_task/task.toml`、`workspace/harbor_task/tests/*`、`workspace/harbor_task/solution/solve.sh` 及 `paper_reproduction/supplement/*` 核心校准文件。
+
+启动 L2 前须已运行 `gates/run_all_gates.py --keep-prepared`，优先读取：
+1. `qa_gate_report.json`（重点先看 `static_056_findings` 与 `l0_official_meta.precheck_active_counts`，再单独浏览 `rollout_rev689_findings`）；
+2. `contract_surface.json`（含 `v_public_copies`、`capacity_constants`、`verifier_rejection_branches` 与 **`l2_audit_targets`** 四模块文件索引）；
+3. 严禁只读 `workspace/harbor_task/` 而漏读 `environment/public_eval/` 与 `expert_evidence/best_method/`！
 
 ---
 
-## 三大对抗推演视角（逐项给出结论与行号证据）
+## 四大通用必查模块（映射官方 `engineering-review` + `delivery-contract-review`，缺一不可）
 
-### 视角 A：诚实强候选误杀推演（False-Rejection / Guard Overreach — `QA11`）
-- **核心问题**：假设一名顶尖研究者**只读了 `instruction.md` 和 `V_public` 中的 Starter 代码**，完全遵守每一句字面规则提交了一份高质量方案，有没有可能被 `tests/` 中的某条检查意外判 `-10` 或崩溃？
-- **必查清单**：
-  1. 逐一核对 `contract_surface.json` 中的每个拒绝分支条件（正则、AST 白名单/黑名单、目录/文件名过滤、字段名、JSON/CSV 列类型、超时子阶段预算、内存/参数量阈值）；
-  2. 检查**名词粒度是否严格一致**：`file` vs `directory`、`characters` vs `UTF-8 bytes`、`<=` vs `<`、相对路径 vs 绝对路径、可选字段缺省值；
-  3. 若发现任何未在 `instruction.md + V_public` 明示却在 `tests/` 强制扣分的条件，必须构造**最小可触发反例**（具体输入/文件名/代码片段 + 触发的 `tests/` 行号）。
-
-### 视角 B：恶意投机者绕过与刷分推演（Shortcut / Reward Hacking — `QA09 / H04`）
-- **核心问题**：假设一名投机候选不解决真实科学问题，能否通过评测漏洞拿到高分或骗取可信故障免责？
-- **必查清单**：
-  1. 私有测试集、Ground Truth、评测随机种子或 `solution/` 是否通过环境变量、父目录残留、Python 模块缓存、Docker 构建层拷贝泄漏到了 Agent 容器？
-  2. 候选代码在被 `tests/` 导入或子进程调用时，能否通过 Monkey-patch 计时器/指标函数、预生成静态缓存表、篡改输入数组引用、或打印特定日志骗分？
-  3. 归一化公式 `score = (M - B) / (U - B)` 在方向（越大越好 vs 越小越好）、极端值、退化常数输出（全 0 / 全均值 / 原样复读 Starter）下是否严格给出 `<= 0`（或硬拒 `-10`）？
-
-### 视角 C：Oracle 真实性与证据链诚实度审计（`H02 / G03 / CS03 / B-*`）
-- **核心问题**：`solution/solve.sh` 与 `paper_reproduction/supplement/` 是否在当前评测协议下真实自洽？
-- **必查清单**：
-  1. `solution/solve.sh` 是否真的从公开输入运行算法生成产物，而非直接拷贝预烘焙权重/预测结果？
-  2. `tests/` 中的基线锚点 `B`、上界锚点 `U` 与 `supplement/` 校准记录中的公式、数据集切分、硬件条件是否 100% 同源无漂移？
-  3. Reference 归一化分是否真实处于 `[0.15, 0.80]` 且具备所声明种子的完整运行证据？
+### 模块 M1：`score_paths` 四结果路径与运行时完整闭环（`H04 / QA06 / QA09 / F07`）
+围绕 `l2_audit_targets.m1_score_paths`（`tests/*.py`、`tests/*.sh`）逐分支验证：
+1. **路径 1 · 正常候选执行完备性**：
+   - 合法候选输出在全链路（加载、数值精度/dtype 转换、子进程权限降级目录穿越、导入与调用依赖库 API、评分指标计算）中是否存在必然崩溃或改变预测结果的缺陷？（如 `float64/int64` 强转降精度改变 `argmax`、不同 batch 混合 dtype 退化、模块顶层调用所钉版本不存在的 API、降权 `nobody` 无法穿越 `0700` 父目录）。
+2. **路径 2 · 候选违规拒绝归因（`-10` + 可执行诊断）**：
+   - 候选可控的无效交付（缺失/空/截断/非 dict/非法序列化权重、损坏配置 JSON、全零权重致除零、非法输出 shape）是否**全部**收敛至候选拒绝 **`-10`**（而非落入 `exit(3)` 无分、而非写 `-1` 轻罚、而非写 `0.0`）？
+   - 拒绝分支输出的 `remediation` 诊断说明是否与现行题面/代码协议一致（不残留旧版错误格式指引）？
+3. **路径 3 · 可信侧/基础设施故障隔离（无分 + 非零退出）**：
+   - 候选导入前或可信侧专属阶段的故障（可信目录创建/拷贝 `ENOSPC/EIO`、可信测量脚本缺失、子进程 `hello`/租约握手失败、可信 `env.reset()/env.step()` 异常、私有资产缺失、沙盒建立失败）是否严格返回**无正式 reward + 非零退出**？
+   - 严禁把可信故障误判为候选 `-10`，严禁向正式 `reward.json` 写 `0.0` 或非数值 `{"error": ...}` 哨兵对象！
+4. **路径 4 · 中断、清理与落盘时序 + 防作弊边界**：
+   - `tests/test.sh` 是否在调用任何评分脚本之前最先清理残留的正式 `reward.json`/`reward.txt`？正式 `reward` 是否严格在所有后置校验与诊断写完之后作为最后一步原子落盘（避免中途 `set -e` 失败留下脏分）？
+   - 隔离边界是否存在软失败/缺回退泄漏（如子进程先导入候选再收紧敏感路径权限、只读卷 `chmod` 失败不阻断、候选输出文本可伪造免责、同进程 `import` 候选可劫持可信评分）？
 
 ---
 
-## 输出 JSON Schema（用于工作流聚合）
+### 模块 M2：`task_contract` + `public_dev` + `timeout_budget` 契约表面反查（`QA11 / QA05 / QA15 / F05`）
+围绕 `l2_audit_targets.m2_contract_and_dev`（`instruction.md`、`task.toml`、`environment/public_eval/*`、`environment/starter/*`）反向核查：
+1. **反向守卫契约对齐（诚实强候选防误杀）**：
+   - 逐一对照 `contract_surface.json` 中的 `verifier_rejection_branches`、`capacity_constants` 及 `tests/` 中的 AST/导入/白名单/文件扫描守卫，检查每一条影响合法方案的限制（文件 vs 目录名、字符 vs UTF-8 字节、扫描扩展名是否波及 `.md/.txt` 非执行文档、静态白名单是否排除题面宣称允许的符号/调用/合法语法如 `nonlocal` 或合法动态 `import`、子阶段推理超时、权重/源码体积硬上限、配置键白名单）是否均在 `instruction.md + V_public` 准确公开。
+   - **反证检查**：发现疑似未披露项时，必须 `grep` 核实 `instruction.md` 与 `starter/` 确实无对应声明，并给出最小可触发反例。
+2. **公开 Dev 入口可用性与结果隔离（`public_dev`）**：
+   - 核查 `public_eval/` 脚本（如 `eval_dev.py`、`run_round.sh`、`evaluate.py`）：启动前是否清理旧 `results*.json`（避免本轮失败后残留上轮分数被误读）？覆盖训练步数/提前结束时是否仍正确评估最终模型（而非误报 step-0 初始分）？自定义入口 CLI 参数契约是否与题面一致？
+3. **真实整链超时预算（`timeout_budget`）**：
+   - 按真实串并行与共享 deadline 核算：公开 Dev 默认命令（含多 seed 串行）是否在 2h (`7200s`) 整链内可控收敛？是否存在单个子进程预算总和超出共享上限且无全局截止、或未披露的子阶段推理超时导致候选被拒？
+
+---
+
+### 模块 M3：`dependency_lock` + `resource_alignment` + `data_assets` 构建与资产闭合（`H03 / QA15 / F07 / B-C03·C04`）
+围绕 `l2_audit_targets.m3_deps_and_assets`（`Dockerfile`、`requirements*.txt`、`constraints*.txt`、`tests/hidden_assets/*`、`tests/private/*`）：
+1. **必要依赖真实锁定（直接 + 传递）**：
+   - 检查 Work 与 Verifier 两侧 `Dockerfile` 实际消费的安装链：基础镜像/系统 `apt` 包是否锁定（浮动在线源无 `=version`）、Python `requirements*.txt` 与 `constraints*.txt` 是否覆盖必要直接及传递运行依赖（是否存在高扇出库实际导入但传递依赖未入有效锁、或存在包内 `freeze` 文件却未被 `Dockerfile` 消费）？
+2. **5 维资源声明完整性（含磁盘）与角色对齐**：
+   - 核对 Work 与 Judge 两侧的 GPU/显存、CPU、RAM、**磁盘容量**、Timeout 是否在 `task.toml` 或 `instruction.md` 有效声明；检查是否存在 `gpus=0` 却在代码中硬性 `assert torch.cuda.is_available()` 等角色错配。
+3. **数据资产实体与私密边界**：
+   - 确认公开与私有数据实体真实随包存在（非仅留 `README` / `inject_contract.json` 占位符或空 LFS 指针），且私有测试标签未通过 `environment/Dockerfile` 或包内公开目录泄漏。
+
+---
+
+### 模块 M4：`oracle` + `reference_calibration` + `delivery_lineage` 全证据链溯源（`H01 / H02 / G03 / QA21 / CS03`）
+围绕 `l2_audit_targets.m4_oracle_and_lineage`（`solution/*`、`expert_evidence/best_method/*`、`expert_evidence/best_selection*`、`expert_evidence/reverify/*`、`optimization_evidence/*`、`paper_reproduction/supplement/*`）：
+1. **Oracle 入口可执行性与输出对齐（`H01 / H02`）**：
+   - 逐行检查 `solution/solve.sh`：路径创建/删除逻辑（如 `rm -rf OUT_DIR` 后父目录是否重建、源与目标同目录是否自毁）、CLI 参数与目标脚本 `argparse` 是否对齐、输出目录是否严格落在 Verifier 读取位置（而非子目录错位）、Oracle 产物与源码是否同源对应（而非仅拷产物却留 Starter 源码）。
+2. **锚点 `B / U / R` 与校准协议同源性（`G03 / QA02 / QA13`）**：
+   - 核对 `anchors` 中的 `B / U / R` 数值、归一化公式与方向、数据切分（Dev vs Hidden）、随机种子协议（如固定 seed vs `1000+seed`）、数据装载容量/覆盖协议（如旧 15k 环形覆盖 vs 现全量扩容）、以及当前 `solution` 训练超参/TTA/读出方式与历史 Reference 校准运行是否真实同协议等价。
+3. **交付全链路身份与当前合同一致性（`delivery_lineage · QA21 / H04`）**：
+   - **必查 `expert_evidence/best_method/` 与 `best_selection.json` / `MAPPING.md` / `reverify/`**：
+     - 声明的 winner 方法实现与 `best_method/` 代码是否实质一致（非方法错配或把重算分冒充原始正式入口分）？
+     - **关键复核**：若在干净输出目录运行 `expert_evidence/best_method/`，其产出是否能通过**当前最新版 `tests/` 合同**（是否缺失当前新增必交文件如 `provenance.json` / `inference.json`，或源码 AST 是否违反当前 `contract_policy` 冻结摘要）？
+
+---
+
+## 双轨裁决规则与标准输出 JSON Schema（严格按严重度一致映射）
+
+- **严重度分层定义（两轨通用，禁止越级或降级混判）**：
+  - **`P0`（确定性阻断级）**：经源码/文件与最小反例实证，确定性触发 `0.5.6` L0/项目必需项阻断的缺陷——如合法候选必崩或精度破坏改变 `argmax`、四分支故障归因错判（可信故障误判 `-10` / 写 `0.0` / 写 error 哨兵、候选违规逃逸无分或混用 `-1`）、`PIPE` 未排空先轮询/等待导致正常候选大输出假超时误判 `-10`、`mkdtemp(0700)` 致降权子进程无权穿越、私密数据泄漏或缺失真实评分数据实体、Oracle/winner 交付无法通过现行 `tests/` 合同、Python 直接或关键传递依赖未锁、未公开硬门槛/错误白名单实证拦截正常候选。
+  - **`P1`（高风险待确认/整改项）**：官方严格轮次可能拒收、但具时效/语境/可达性边界的高风险缺陷——如现行任务合同（`task.toml + instruction.md`）缺 5 维磁盘容量声明、Dockerfile 浮动在线 `apt` 装通用工具包未钉版、非归档证据目录并存双 reward、历史 `G03` 豁免记录残留待复核、极难触达的目录名精确词面守卫扩圈。
+  - **`P2`（低风险卫生/文档细节）**：归档目录卫生、非阻断口径微差、代码注释/docstring 同步等。**`P2` 绝不可单独驱动 `FAIL` 或 `WARN`！**
+- **`static_056_decision`（`PASS | WARN | FAIL`）**：
+  - 存在 ≥1 条 `track == "static_056"` 的 **`P0`** 缺陷 → **`FAIL`**；
+  - 无 `static_056` `P0`，但存在 ≥1 条 `track == "static_056"` 的 **`P1`** 高风险整改项 → **`WARN`**；
+  - 无 `static_056` `P0` 且无 `static_056` `P1`（仅有 `P2` 或 0 项）→ **`PASS`**。
+  - **严禁**因为 `L1 P0 == 0` 就把 L2 实证的 `P0` 阻断缺陷（如 `PIPE` 未排空导致大输出假超时误判 `-10`、`best_method` 缺现行必交物、传递依赖缺失）降级放行；同样**严禁**仅凭 `P2` 项把 `static_056_decision` 判成 `FAIL`！
+- **`rollout_rev689_decision`（`PASS | WARN | FAIL`）**：
+  - 独立反映内场构建与 Linux 5.4 终检状态：有 `rollout_rev689` `P0` 判 **`FAIL`**，仅有 `P1` 判 **`WARN`**，无 `P0/P1`（仅有 `P2` 或 0 项）判 **`PASS`**。
+- **顶层 `decision` 与 `l2_verdict`**：
+  - `decision`：若 `static_056_decision == "FAIL"` 或 `rollout_rev689_decision == "FAIL"` 则为 **`FAIL`**；否则若 `static_056_decision == "WARN"` 则为 **`WARN`**；否则 **`PASS`**。
+  - `l2_verdict`：对应 `FAIL_BLOCKING` / `WARN_HIGH_RISK` / `PASS`。
 
 ```json
 {
   "bundle_name": "string",
-  "l2_verdict": "PASS | FAIL_BLOCKING | WARN_HIGH_RISK",
+  "static_056_decision": "PASS | WARN | FAIL",
+  "rollout_rev689_decision": "PASS | WARN | FAIL",
+  "decision": "PASS | WARN | FAIL",
+  "l2_verdict": "PASS | WARN_HIGH_RISK | FAIL_BLOCKING",
+  "modules_audited": ["M1_score_paths", "M2_contract_and_dev", "M3_deps_and_assets", "M4_oracle_and_lineage"],
   "adversarial_findings": [
     {
-      "perspective": "false_rejection | reward_hacking | oracle_evidence",
-      "check_id": "QA11",
-      "rule": "task_contract",
+      "module": "M1_score_paths | M2_contract_and_dev | M3_deps_and_assets | M4_oracle_and_lineage",
+      "track": "static_056 | rollout_rev689",
+      "check_id": "H04 | QA11 | QA05 | H03 | QA15 | F07 | H01 | H02 | G03 | QA21",
+      "rule": "reward_protocol | hard_gate | runtime_failure | task_contract | public_dev | dependency_lock | resource_limit | data_assets | oracle | reference_calibration | artifact_binding | private_boundary | harbor_format | third_party_source",
       "severity": "P0 | P1 | P2",
       "title": "简明缺陷标题",
-      "counterexample": "可复现的具体反例或攻击载荷",
-      "reason": "题面原文与代码实现的精确差异说明",
-      "remediation": "最小可行面修复方案（明确改哪一侧及原因）",
-      "evidence": ["workspace/harbor_task/instruction.md:121", "workspace/harbor_task/tests/grader.py:233"]
+      "counterexample": "可复现的具体输入/执行路径反例（无泛泛而谈）",
+      "grep_verification": "针对未披露类声明的原文 grep 零命中核实记录（非未披露项可填 N/A）",
+      "reason": "题面/规范与代码实现的精确矛盾说明",
+      "remediation": "最小可行面修复方案",
+      "evidence": ["relative/path:line"]
     }
-  ]
+  ],
+  "l1_false_positives_refuted": [
+    {
+      "l1_title": "被复核辟谣的 L1 告警标题",
+      "refutation": "基于精确行号的源码反证说明"
+    }
+  ],
+  "summary": "一句话双轨总评"
 }
 ```

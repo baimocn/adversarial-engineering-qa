@@ -195,6 +195,72 @@ def _extract_python_rejection_branches_and_limits(
     return branches, cap_consts
 
 
+def _has_disk_budget_declaration(text: str) -> bool:
+    """Check whether text contains an explicit numeric disk/storage capacity declaration (excluding removal notes)."""
+    for line in text.splitlines():
+        if re.search(r"移除\s*storage_mb|不支持磁盘限额|removed?\s+storage_mb", line, re.IGNORECASE):
+            continue
+        if re.search(
+            r"(?:disk(?:\s+(?:space|capacity|budget|limit|quota|size))?|storage\s*(?:space|capacity|budget|limit|quota|size|_mb|_gb)|ephemeral[_\s-]*storage|磁盘|硬盘|存储空间|存储容量|可用空间)[^\n;；。]{0,28}\b\d+(?:\.\d+)?\s*(?:gb|gib|mb|mib|tb|tib)\b",
+            line,
+            re.IGNORECASE,
+        ):
+            return True
+        if re.search(
+            r"\b\d+(?:\.\d+)?\s*(?:gb|gib|mb|mib|tb|tib)\b[^\n;；。]{0,24}(?:disk|storage\s*(?:space|capacity|budget|limit|quota)|ephemeral[_\s-]*storage|磁盘|硬盘|存储空间|存储容量)",
+            line,
+            re.IGNORECASE,
+        ):
+            return True
+        if re.search(r"^\s*storage_mb\s*=\s*\d+", line):
+            return True
+    return False
+
+
+def _build_l2_audit_targets(bundle: TaskBundle) -> dict[str, list[str]]:
+    """Build structured file target index aligned with the 4 general 0.5.6 L2 audit modules."""
+    m1_score: list[str] = []
+    m2_contract_dev: list[str] = []
+    m3_deps_assets: list[str] = []
+    m4_oracle_lineage: list[str] = []
+
+    rel_task = bundle.rel_task_root.rstrip("/")
+    for rel in bundle.rel_files:
+        low = rel.lower()
+        name = Path(rel).name
+        if rel.startswith(f"{rel_task}/tests/") and Path(rel).suffix.lower() in {".py", ".sh", ".bash", ".json", ".yaml", ".yml"}:
+            if "hidden_assets" in low or "/private/" in low:
+                m3_deps_assets.append(rel)
+            else:
+                m1_score.append(rel)
+        elif rel in {f"{rel_task}/instruction.md", f"{rel_task}/task.toml"}:
+            m2_contract_dev.append(rel)
+        elif rel.startswith(f"{rel_task}/environment/public_eval/") or rel.startswith(f"{rel_task}/environment/starter/"):
+            if Path(rel).suffix.lower() in {".py", ".sh", ".bash", ".md", ".json", ".yaml", ".yml"}:
+                m2_contract_dev.append(rel)
+        elif name == "Dockerfile" or name.endswith(".Dockerfile") or ("requirements" in low or "constraints" in low):
+            if "paper_reproduction" not in low:
+                m3_deps_assets.append(rel)
+        elif rel.startswith(f"{rel_task}/solution/"):
+            if Path(rel).suffix.lower() in {".py", ".sh", ".bash", ".md", ".json", ".yaml", ".yml"}:
+                m4_oracle_lineage.append(rel)
+        elif rel.startswith("expert_evidence/") and any(
+            k in low for k in ("best_method/", "best_selection", "mapping.md", "reverify/")
+        ):
+            if Path(rel).suffix.lower() in {".py", ".sh", ".md", ".json"}:
+                m4_oracle_lineage.append(rel)
+        elif (rel.startswith("optimization_evidence/") or "paper_reproduction/supplement/" in rel) and Path(rel).suffix.lower() in {".md", ".json"}:
+            if len(m4_oracle_lineage) < 40:
+                m4_oracle_lineage.append(rel)
+
+    return {
+        "m1_score_paths": m1_score[:30],
+        "m2_contract_and_dev": m2_contract_dev[:30],
+        "m3_deps_and_assets": m3_deps_assets[:30],
+        "m4_oracle_and_lineage": m4_oracle_lineage[:40],
+    }
+
+
 def run_gate_contract_surface(bundle: TaskBundle) -> tuple[list[GateFinding], dict[str, Any]]:
     findings: list[GateFinding] = []
     surface: dict[str, Any] = {
@@ -202,12 +268,43 @@ def run_gate_contract_surface(bundle: TaskBundle) -> tuple[list[GateFinding], di
         "v_public_copies": [],
         "capacity_constants": [],
         "verifier_rejection_branches": [],
+        "l2_audit_targets": _build_l2_audit_targets(bundle),
     }
 
     inst_path = bundle.task_root / "instruction.md"
     inst_text = bundle.read_text_safe(inst_path) or ""
     if inst_path.is_file():
         surface["instruction_path"] = bundle.rel(inst_path)
+
+    # 0. Universal 0.5.6 QA15: Disk/Storage capacity declaration across ACTIVE task contract
+    # (task.toml + instruction.md + active task_root docs — NEVER historical expert_evidence/ logs)
+    toml_text = bundle.read_text_safe(bundle.task_toml_path) or "" if bundle.task_toml_path else ""
+    resource_texts = [toml_text, inst_text]
+    rel_task_prefix = bundle.rel_task_root.rstrip("/") + "/"
+    for p in bundle.files:
+        rel_p = bundle.rel(p)
+        if p.suffix.lower() == ".md" and rel_p.startswith(rel_task_prefix):
+            if any(k in p.name.lower() for k in ("资源", "resource", "budget")):
+                t = bundle.read_text_safe(p)
+                if t:
+                    resource_texts.append(t)
+    if (bundle.task_toml_path or inst_path.is_file()) and not any(_has_disk_budget_declaration(t) for t in resource_texts):
+        findings.append(
+            GateFinding(
+                gate="G2_contract_surface",
+                check_id="QA15",
+                rule="resource_limit",
+                severity="P1",
+                title="task.toml 与题面文档均未检出 Work/Judge 磁盘容量声明",
+                reason=(
+                    "在 task.toml、instruction.md 及资源说明文档中均未检测到明确的磁盘/存储容量预算数值；"
+                    "现行 0.5.6 QA15 要求声明包含磁盘在内的必需资源上限（因旧 precheck 拒收 task.toml 的 storage_mb，移除后容易导致题面侧一并漏声明）。"
+                ),
+                remediation="在 instruction.md（及 task.toml 注释或资源说明）中明确 Work 与 Verifier 环境的可用磁盘容量预算。",
+                evidence=[bundle.rel(bundle.task_toml_path or inst_path) + ":1"],
+                track="static_056",
+            )
+        )
 
     # 1. Inspect environment/Dockerfile & .dockerignore for V_public and private leakage
     env_df = bundle.task_root / "environment" / "Dockerfile"
@@ -363,7 +460,7 @@ def run_gate_contract_surface(bundle: TaskBundle) -> tuple[list[GateFinding], di
                                 gate="G2_contract_surface",
                                 check_id="QA11",
                                 rule="task_contract",
-                                severity="P0",
+                                severity="P1",
                                 title="文件名守卫超范围拦截了子目录名（QA11 守卫扩圈隐患）",
                                 reason=(
                                     f"{rel_py}:{hit_ln} 在目录树遍历 (`{root_var}, {dir_var}, {file_var}`) 中对子目录名 `{dir_var}` "

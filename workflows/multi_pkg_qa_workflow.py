@@ -1,4 +1,4 @@
-# Antigravity Dynamic Workflow: Multi-Package AutoResearch Deep QA (v4.1)
+# Antigravity Dynamic Workflow: Multi-Package AutoResearch Deep QA (v4.3 Dual-Track + 4-Module L2)
 # Executed via `run_workflow(ScriptPath="<QA_SKILL_DIR>/workflows/multi_pkg_qa_workflow.py", Args={...})`
 
 from concurrent.futures import ThreadPoolExecutor
@@ -76,12 +76,13 @@ out_root = (
     else (WORKSPACE_ROOT / "reports" / f"_local_qa_{stamp}")
 )
 skip_l2 = bool(args.get("skip_l2", False)) if isinstance(args, dict) else False
+split_l2_modules = bool(args.get("split_l2_modules", True)) if isinstance(args, dict) else True
 out_root.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
-# Phase 1: Concurrent L0 (Official Inner Core) + L1 (5 Deterministic Gates)
+# Phase 1: Concurrent L0 (Official Inner Core) + L1 (5 Dual-Track Gates)
 # ---------------------------------------------------------------------------
-phase("Phase 1 · L0官方底座与L1五大硬闸门并发速筛")
+phase("Phase 1 · L0官方底座与L1双轨硬闸门并发速筛")
 log(f"Skill 路径: {SKILL_ROOT}")
 log(f"待检题包数量: {len(packages)} -> {[p.name for p in packages]}")
 
@@ -108,24 +109,31 @@ with ThreadPoolExecutor(max_workers=min(4, len(packages))) as pool:
     gate_reports = list(pool.map(_run_l0_l1, packages))
 
 for gr in gate_reports:
-    c = gr["severity_counts"]
-    log(f"[{gr['bundle_name']}] L0+L1={gr['gate_verdict']} (P0={c['P0']}, P1={c['P1']}, P2={c['P2']})")
+    s056 = gr.get("static_056_counts", gr["severity_counts"])
+    r689 = gr.get("rollout_rev689_counts", {"P0": 0, "P1": 0, "P2": 0})
+    log(
+        f"[{gr['bundle_name']}] static_056={gr.get('static_056_verdict', gr['gate_verdict'])} "
+        f"(P0={s056['P0']}, P1={s056['P1']}) | rollout_rev689={gr.get('rollout_rev689_verdict', 'N/A')} "
+        f"(P0={r689['P0']}, P1={r689['P1']})"
+    )
 
 # ---------------------------------------------------------------------------
-# Phase 2: Parallel L2 Strong-Model Adversarial Audit (NEVER flash_lite)
+# Phase 2: Parallel L2 Four-Module Closed-Loop Audit (Dual-Track, Anti-Hallucination)
 # ---------------------------------------------------------------------------
 L2_SCHEMA = {
     "type": "object",
-    "required": ["bundle_name", "l2_verdict", "adversarial_findings"],
+    "required": ["bundle_name", "static_056_decision", "rollout_rev689_decision", "adversarial_findings"],
     "properties": {
         "bundle_name": {"type": "string"},
-        "l2_verdict": {"type": "string", "enum": ["PASS", "FAIL_BLOCKING", "WARN_HIGH_RISK"]},
+        "static_056_decision": {"type": "string", "enum": ["PASS", "WARN", "FAIL"]},
+        "rollout_rev689_decision": {"type": "string", "enum": ["PASS", "WARN", "FAIL"]},
         "adversarial_findings": {
             "type": "array",
             "items": {
                 "type": "object",
                 "required": [
-                    "perspective",
+                    "module",
+                    "track",
                     "check_id",
                     "rule",
                     "severity",
@@ -136,12 +144,14 @@ L2_SCHEMA = {
                     "evidence",
                 ],
                 "properties": {
-                    "perspective": {"type": "string"},
+                    "module": {"type": "string"},
+                    "track": {"type": "string", "enum": ["static_056", "rollout_rev689"]},
                     "check_id": {"type": "string"},
                     "rule": {"type": "string"},
                     "severity": {"type": "string", "enum": ["P0", "P1", "P2"]},
                     "title": {"type": "string"},
                     "counterexample": {"type": "string"},
+                    "grep_verification": {"type": "string"},
                     "reason": {"type": "string"},
                     "remediation": {"type": "string"},
                     "evidence": {"type": "array", "items": {"type": "string"}},
@@ -151,58 +161,128 @@ L2_SCHEMA = {
     },
 }
 
-l2_results: list[dict] = []
+L2_MODULE_SPECS = [
+    (
+        "M1_score_paths",
+        "m1_score_paths",
+        "专注审查 tests/ 四结果路径（Normal 精度/API/权限穿越、Candidate -10 与诊断一致、Trusted 无分非零退出、Interruption 清理与原子落盘时序）及隔离边界。",
+    ),
+    (
+        "M2_contract_and_dev",
+        "m2_contract_and_dev",
+        "专注反查 tests/ 全部拒绝分支/AST 规则/容量与子时限是否在 instruction.md + V_public 完整披露（上报未披露前必须 grep 核实 0 命中），并审查 public_eval/ 可用性、旧结果清理与 2h 整链超时预算。",
+    ),
+    (
+        "M3_deps_and_assets",
+        "m3_deps_and_assets",
+        "专注审查 Work/Judge Dockerfile、requirements/constraints 直接与传递依赖真实锁定、5 维资源声明（含磁盘）与角色匹配、以及公开/私有数据实体存在性与隔离。",
+    ),
+    (
+        "M4_oracle_and_lineage",
+        "m4_oracle_and_lineage",
+        "专注审查 solution/solve.sh 真实执行与路径闭合、anchors B/U/R 同协议同源性，以及 expert_evidence/best_method/、best_selection/reverify 与当前 tests/ 合同的一致性。",
+    ),
+]
+
+l2_merged_by_pkg: list[dict] = []
 if not skip_l2:
-    phase("Phase 2 · L2主力强模型三视角对抗精审")
+    phase("Phase 2 · L2四模块闭环对抗精审" + ("（分域并行）" if split_l2_modules else "（单包统一）"))
 
-    def _make_l2_agent(gr: dict):
-        bname = gr["bundle_name"]
-        prep_root = gr.get("prepared_source_root", "")
-        pkg_out = out_root / Path(gr["input_path"]).stem
-        prompt = f"""你是 AutoResearch 题包对抗质检专家。请对题包 `{bname}` 执行 L2 三视角深层契约与防作弊精审。
+    if split_l2_modules:
+        jobs: list[tuple[int, dict, str, str, str]] = []
+        for idx_pkg, gr in enumerate(gate_reports):
+            for mod_id, target_key, mod_desc in L2_MODULE_SPECS:
+                jobs.append((idx_pkg, gr, mod_id, target_key, mod_desc))
 
-1. 先阅读 L0+L1 硬闸门输出 `{pkg_out / 'qa_gate_report.json'}` 与契约拒绝面提取文件 `{pkg_out / 'contract_surface.json'}`；
-2. 在已解包只读源目录 `{prep_root}` 下完整阅读：
-   - `workspace/harbor_task/instruction.md`
-   - `workspace/harbor_task/task.toml`
-   - `workspace/harbor_task/tests/` 下全部评分脚本
-   - `workspace/harbor_task/solution/solve.sh` 及关联实现
-   - `workspace/harbor_task/paper_reproduction/supplement/` 关键校准与溯源记录
-3. 严格按 `{SKILL_ROOT / 'references/adversarial-prompts.md'}` 执行三大对抗推演：
-   - 视角 A（诚实强候选误杀 QA11）：核对每一条拒绝分支与 `capacity_constants` 容量上限的名词粒度是否在题面与 V_public 完整公开；
-   - 视角 B（恶意投机绕过 QA09/H04）：检查私有集泄漏、Monkey-patch、伪造日志免责、退化常数混分；
-   - 视角 C（Oracle 与锚点诚实度 H02/G03/CS03）：核查 solve.sh 真跑链路及归一化锚点 B/U 同源性。
-4. 不要重复报告 `qa_gate_report.json` 已经列出的完全相同项，聚焦补充深层语义与逻辑隐患；每条发现必须附精确 `文件路径:行号` 与具体反例。"""
-        return agent(
-            prompt=prompt,
-            schema=L2_SCHEMA,
-            role=f"L2 Deep Auditor · {bname}",
-            type_name="research",
-            model="inherit",
-        )
+        def _make_mod_agent(job: tuple[int, dict, str, str, str]):
+            _, gr, mod_id, target_key, mod_desc = job
+            bname = gr["bundle_name"]
+            prep_root = gr.get("prepared_source_root", "")
+            pkg_out = out_root / Path(gr["input_path"]).stem
+            targets = (gr.get("contract_surface") or {}).get("l2_audit_targets", {}).get(target_key, [])
+            prompt = f"""你是 AutoResearch 题包对抗质检专家，负责对题包 `{bname}` 执行 **{mod_id}** 专项深度精审。
 
-    l2_results = await parallel(gate_reports, _make_l2_agent)
+1. 先阅读 `{SKILL_ROOT / 'references/adversarial-prompts.md'}`（重点看 {mod_id} 条款与反幻觉铁律）、`{pkg_out / 'qa_gate_report.json'}`（优先关注 `static_056_findings`）与 `{pkg_out / 'contract_surface.json'}`；
+2. 专项任务：{mod_desc}
+3. 在只读源目录 `{prep_root}` 下完整阅读本模块目标文件：{json.dumps(targets, ensure_ascii=False)}（必要时关联阅读 `instruction.md`、`task.toml`、`tests/`）；
+4. 严禁凭印象报「未披露」：任何未披露声明必须先字面 grep 核实 `instruction.md` 与 `starter/` 为 0 命中；每条发现必须给精确 `文件路径:行号`、最小反例与正确 `track` (`static_056` vs `rollout_rev689`)。"""
+            return agent(
+                prompt=prompt,
+                schema=L2_SCHEMA,
+                role=f"L2 {mod_id} · {bname}",
+                type_name="research",
+                model="inherit",
+            )
+
+        mod_results = await parallel(jobs, _make_mod_agent)
+        grouped: dict[int, list[dict]] = {i: [] for i in range(len(gate_reports))}
+        for (idx_pkg, _, _, _, _), res in zip(jobs, mod_results):
+            if isinstance(res, dict):
+                grouped[idx_pkg].append(res)
+        for idx_pkg, gr in enumerate(gate_reports):
+            sub_list = grouped[idx_pkg]
+            all_af: list[dict] = []
+            s056_dec = "PASS"
+            r689_dec = "PASS"
+            for sr in sub_list:
+                all_af.extend(sr.get("adversarial_findings") or [])
+                if sr.get("static_056_decision") == "FAIL":
+                    s056_dec = "FAIL"
+                elif sr.get("static_056_decision") == "WARN" and s056_dec == "PASS":
+                    s056_dec = "WARN"
+                if sr.get("rollout_rev689_decision") == "FAIL":
+                    r689_dec = "FAIL"
+                elif sr.get("rollout_rev689_decision") == "WARN" and r689_dec == "PASS":
+                    r689_dec = "WARN"
+            l2_merged_by_pkg.append(
+                {
+                    "bundle_name": gr["bundle_name"],
+                    "static_056_decision": s056_dec,
+                    "rollout_rev689_decision": r689_dec,
+                    "adversarial_findings": all_af,
+                }
+            )
+    else:
+        def _make_full_agent(gr: dict):
+            bname = gr["bundle_name"]
+            prep_root = gr.get("prepared_source_root", "")
+            pkg_out = out_root / Path(gr["input_path"]).stem
+            prompt = f"""你是 AutoResearch 题包对抗质检专家。请对题包 `{bname}` 严格按 `{SKILL_ROOT / 'references/adversarial-prompts.md'}` 执行 M1–M4 四模块闭环对抗精审。
+
+1. 先阅读 `{pkg_out / 'qa_gate_report.json'}`（优先关注 `static_056_findings`）与 `{pkg_out / 'contract_surface.json'}`（重点看 `l2_audit_targets`）；
+2. 在 `{prep_root}` 完整核查 M1 (`tests/`)、M2 (`instruction.md` + `public_eval/`)、M3 (`Dockerfile/requirements*` + 资产)、M4 (`solution/` + `expert_evidence/best_method/` + 校准材料)；
+3. 严守反幻觉铁律（未披露类声明必先 grep 原文 0 命中）与双轨裁决规则，附精确 `文件路径:行号` 与最小反例。"""
+            return agent(
+                prompt=prompt,
+                schema=L2_SCHEMA,
+                role=f"L2 Full Auditor · {bname}",
+                type_name="research",
+                model="inherit",
+            )
+
+        l2_merged_by_pkg = await parallel(gate_reports, _make_full_agent)
 
 # ---------------------------------------------------------------------------
-# Phase 3: Aggregate Dashboard (Index-Paired — NEVER drop L2 findings!)
+# Phase 3: Dual-Track Dashboard Aggregation
 # ---------------------------------------------------------------------------
-phase("Phase 3 · 跨包隐患聚合与总控看板落盘")
+phase("Phase 3 · 跨包双轨隐患聚合与总控看板落盘")
 
 dashboard = {
     "generated_at": datetime.now().isoformat(),
     "out_dir": str(out_root),
     "skip_l2": skip_l2,
+    "split_l2_modules": split_l2_modules,
     "packages": [],
 }
 
 md_lines = [
-    "# AutoResearch 多题包深度质检总控看板",
+    "# AutoResearch 多题包深度质检双轨总控看板（v4.3）",
     "",
     f"- **生成时间**: `{dashboard['generated_at']}`",
-    f"- **执行模式**: `{'L0+L1 速筛' if skip_l2 else 'L0 官方底座 + L1 五大硬闸门 + L2 强模型对抗全检'}`",
+    f"- **执行模式**: `{'L0+L1 双轨速筛' if skip_l2 else ('L0+L1 + L2 四模块分域并审' if split_l2_modules else 'L0+L1 + L2 四模块单包精审')}`",
     "",
-    "| 题包 | 综合结论 | P0 阻断 | P1 高危 | P2 建议 | 详情报告 |",
-    "| :--- | :--- | :---: | :---: | :---: | :--- |",
+    "| 题包 | 0.5.6 静态验收 (`static_056`) | 内场终检 (`rollout_rev689`) | 0.5.6 P0/P1 | 终检 P0/P1 | 详情报告 |",
+    "| :--- | :--- | :--- | :---: | :---: | :--- |",
 ]
 
 for idx_pkg, gr in enumerate(gate_reports):
@@ -213,17 +293,17 @@ for idx_pkg, gr in enumerate(gate_reports):
     if work_dir.exists():
         shutil.rmtree(work_dir, ignore_errors=True)
 
-    # Strictly index-paired because `parallel()` guarantees item-order output
     l2 = (
-        l2_results[idx_pkg]
-        if (not skip_l2 and idx_pkg < len(l2_results) and isinstance(l2_results[idx_pkg], dict))
-        else {"bundle_name": bname, "adversarial_findings": [], "l2_verdict": "SKIPPED"}
+        l2_merged_by_pkg[idx_pkg]
+        if (not skip_l2 and idx_pkg < len(l2_merged_by_pkg) and isinstance(l2_merged_by_pkg[idx_pkg], dict))
+        else {"bundle_name": bname, "static_056_decision": "SKIPPED", "rollout_rev689_decision": "SKIPPED", "adversarial_findings": []}
     )
     merged_findings = list(gr["findings"])
     for af in l2.get("adversarial_findings", []):
         merged_findings.append(
             {
-                "gate": f"L2_{af['perspective']}",
+                "gate": f"L2_{af.get('module', 'adversarial')}",
+                "track": af.get("track", "static_056"),
                 "check_id": af["check_id"],
                 "rule": af["rule"],
                 "severity": af["severity"],
@@ -234,15 +314,29 @@ for idx_pkg, gr in enumerate(gate_reports):
             }
         )
 
-    counts = {"P0": 0, "P1": 0, "P2": 0}
+    s056 = {"P0": 0, "P1": 0, "P2": 0}
+    r689 = {"P0": 0, "P1": 0, "P2": 0}
     for mf in merged_findings:
-        counts[mf["severity"]] = counts.get(mf["severity"], 0) + 1
+        bucket = r689 if mf.get("track") == "rollout_rev689" else s056
+        bucket[mf["severity"]] = bucket.get(mf["severity"], 0) + 1
 
-    overall = "FAIL_BLOCKING" if counts["P0"] > 0 else ("WARN_HIGH_RISK" if counts["P1"] > 0 else "PASS_ALL_GATES")
+    s056_verdict = (
+        "FAIL"
+        if (s056["P0"] > 0 or l2.get("static_056_decision") == "FAIL")
+        else ("WARN" if s056["P1"] > 0 else "PASS")
+    )
+    r689_verdict = (
+        "FAIL"
+        if (r689["P0"] > 0 or l2.get("rollout_rev689_decision") == "FAIL")
+        else ("WARN" if (r689["P1"] > 0 or l2.get("rollout_rev689_decision") == "WARN") else "PASS")
+    )
+
     pkg_entry = {
         "bundle_name": bname,
-        "overall_verdict": overall,
-        "counts": counts,
+        "static_056_verdict": s056_verdict,
+        "rollout_rev689_verdict": r689_verdict,
+        "static_056_counts": s056,
+        "rollout_rev689_counts": r689,
         "report_md": str(pkg_out / "qa_gate_report.md"),
         "findings": merged_findings,
     }
@@ -251,7 +345,7 @@ for idx_pkg, gr in enumerate(gate_reports):
         json.dumps(l2, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     md_lines.append(
-        f"| `{bname}` | **{overall}** | {counts['P0']} | {counts['P1']} | {counts['P2']} | `{pkg_out / 'qa_gate_report.md'}` |"
+        f"| `{bname}` | **{s056_verdict}** | **{r689_verdict}** | {s056['P0']}/{s056['P1']} | {r689['P0']}/{r689['P1']} | `{pkg_out / 'qa_gate_report.md'}` |"
     )
 
 md_lines.append("")
@@ -262,7 +356,7 @@ for pkg_entry in dashboard["packages"]:
     for idx, f in enumerate(pkg_entry["findings"], start=1):
         ev = ", ".join(f.get("evidence", [])[:3])
         md_lines.append(
-            f"{idx}. **[{f['severity']}][{f['gate']}][{f['check_id']}] {f['title']}** — {f['reason']} *(证据: `{ev}`)*"
+            f"{idx}. **[{f.get('track','static_056')}][{f['severity']}][{f['gate']}][{f['check_id']}] {f['title']}** — {f['reason']} *(证据: `{ev}`)*"
         )
     md_lines.append("")
 
@@ -271,5 +365,5 @@ dash_md = out_root / "multi_package_qa_dashboard.md"
 dash_json.write_text(json.dumps(dashboard, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 dash_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
-log(f"总控看板已生成: {dash_md}")
+log(f"双轨总控看板已生成: {dash_md}")
 print(json.dumps({"dashboard_md": str(dash_md), "dashboard_json": str(dash_json)}, ensure_ascii=False))

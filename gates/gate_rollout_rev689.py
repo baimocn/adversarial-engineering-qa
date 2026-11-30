@@ -1,33 +1,12 @@
 #!/usr/bin/env python3
-"""Gate 4 (Feishu Build & Rollout Repair Guide rev 689 + ICM + Innerfield Boundary Gate, v4.2):
-Strictly calibrated against verbatim Feishu `01-返修指引.md (rev 689)`, `02-ICM构建环境与Dockerfile兼容性.md`,
-`innerfield-deployment.md`, and `platform-audit.md` (`B-C01`/`B-C02`):
-
-Hard Blocking (P0 — deterministic platform rejection / kernel crash / illegal architecture):
-1. `B-C01`: Exactly ONE `workspace/harbor_task/task.toml` across entire bundle (Case 6).
-2. `B-C02`: `task.toml` must NOT configure `docker_image` (internal registry unreachable).
-3. `rev 689 #4`: Forbid `snapshot.ubuntu.com` timestamp snapshots.
-4. `ICM`: Forbid explicit non-`linux/amd64` target architecture (`--platform=linux/arm64`, etc.).
-5. `rev 689 Exec #1 / Case 5`: Unhandled Landlock syscalls (Linux 5.4 `ENOSYS(38)`), unhandled
-   `unshare` using `-m/-p/-n/-i/-u/-C/-T` without `-U/-Ur` (`EPERM`), or unhandled `unshare --mount-proc`
-   (new `procfs` mount rejected).
-6. `innerfield-deployment.md`: Docker-in-Docker / host `/var/run/docker.sock` / spawning extra compute containers.
-7. `G03`: Reference normalized score outside `[0.15, 0.80]`.
-8. `rev 689 #1`: Total unpacked bundle size > 50 GiB.
-
-High-Risk Advisory (P1 — non-blocking `WARN_HIGH_RISK`; uncertain compatibility or requires platform review):
-- `rev 689 Exec #3`: Any CUDA `!= 12.2` base image OR PyTorch `cu118/cu121/cu124/cu126` wheel ("无法保证内部兼容性").
-- `rev 689 #6 / ICM`: BuildKit `--mount=type=secret` (fails unless pre-declared to platform; prefer offline).
-- `rev 689 #9 / ICM`: Docker Compose files (default single-container flow unsupported; requires separate review —
-  DO NOT delete required services to force-fit!).
-- `rev 689 #1`: Single file inside build context (`workspace/harbor_task/`) > 5 GiB (5G layer risk) or bundle 20~50 GiB.
-- `rev 689 #4`: `snapshot.debian.org` external archive availability risk.
-- `ICM`: Build-time `nvidia-smi` / `torch.cuda.is_available()` probing.
-- `rev 689 Exec #2`: `task.toml` setting `gpu_types` without `"H20"` (P1); setting `gpu_types` including `"H20"` (P2).
-- `rev 689 Exec #5`: Runtime writes targeting read-only non-`/workspace` dirs (`/root`, `/opt`, `/tmp`, `/dev`).
-- `rev 689 Exec #6`: CPU stage (`gpus = 0`) locking `cpus` / `memory_mb` in `task.toml`.
-- `rev 689 Exec #7`: Hardcoded long `sleep >= 60s` in solution/test scripts (1h precheck `AgentTimeoutError` risk).
-- `QA11`: Author-side `3σ` calibration wording remaining in Solver `instruction.md`.
+"""Gate 4 (Feishu Build & Rollout Repair Guide rev 689 + ICM + Innerfield Boundary Gate, v4.3):
+Dual-track separation (v4.3):
+- `track="static_056"`: Items that are ALSO mandatory in Official 0.5.6 static QA (`B-C01` unique task.toml,
+  `G03` Reference normalized band `[0.15, 0.80]`, and `>50 GiB` total image/bundle limit).
+- `track="rollout_rev689"`: Innerfield build & Linux 5.4 rollout readiness items (`B-C02 docker_image`,
+  `snapshot.ubuntu.com`, `snapshot.debian.org`, `non-amd64`, BuildKit secret, Docker Compose, build-time GPU,
+  `CUDA != 12.2` & non-`cu122` wheels, DinD, Linux 5.4 Landlock/`unshare`, non-`/workspace` writes, long `sleep`,
+  `gpus=0` CPU/RAM lock, `gpu_types`, solver `3σ` hygiene, `>5 GiB` single file layer / `20~50 GiB` size warning).
 """
 from __future__ import annotations
 
@@ -69,16 +48,13 @@ def _check_reference_score_band(bundle: TaskBundle) -> list[GateFinding]:
                             reason=f"{bundle.rel(jf)} 中 `{key}` = {fval:.6f}，未落在平台延续必需区间 `[0.15, 0.80]` 内。",
                             remediation="重新核查上界锚点 U / 基线锚点 B 的科学标定或复现实现，使 Reference 归一化分真实处于 [0.15, 0.80]。",
                             evidence=[f"{bundle.rel(jf)}:1"],
+                            track="static_056",
                         )
                     )
     return findings
 
 
 def _check_unshare_compatibility(rel_f: str, scan_txt: str) -> list[GateFinding]:
-    """Enforce exact rev 689 Exec #1 Linux 5.4 unshare table:
-    - `-m/-p/-n/-i/-u/-C/-T` without `-U`/`-Ur` -> EPERM!
-    - `--mount-proc` -> rejected in sandbox!
-    """
     findings: list[GateFinding] = []
     has_fallback = bool(re.search(r"\bEPERM\b|\bfallback\b|bwrap|bubblewrap|audit_only|skipped", scan_txt, re.IGNORECASE))
 
@@ -99,11 +75,11 @@ def _check_unshare_compatibility(rel_f: str, scan_txt: str) -> list[GateFinding]
                     ),
                     remediation="移除 `--mount-proc`，改用 `unshare -Ur`（按需加 `-m/-n/-p` 且不重挂 procfs）或 `bubblewrap`。",
                     evidence=[f"{rel_f}:{ln}"],
+                    track="rollout_rev689",
                 )
             )
             continue
 
-        # Check flags after `unshare` for restricted namespaces without `-U` / `--user`
         after = line.split("unshare", 1)[1]
         short_flags = "".join(re.findall(r"(?:^|[\s,'\"])-([A-Za-z]+)", after))
         long_flags = set(re.findall(r"--[a-z-]+", after))
@@ -125,6 +101,7 @@ def _check_unshare_compatibility(rel_f: str, scan_txt: str) -> list[GateFinding]
                     ),
                     remediation="在 unshare 参数中加入 `-Ur`（或改用 `bubblewrap`）。",
                     evidence=[f"{rel_f}:{ln}"],
+                    track="rollout_rev689",
                 )
             )
     return findings
@@ -133,7 +110,7 @@ def _check_unshare_compatibility(rel_f: str, scan_txt: str) -> list[GateFinding]
 def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
     findings: list[GateFinding] = []
 
-    # Rule 1 (B-C01 / Case 6): Exactly ONE task.toml across the entire bundle, at workspace/harbor_task/task.toml
+    # Rule 1 (B-C01 / Case 6): Exactly ONE task.toml across the entire bundle -> static_056
     all_task_tomls = [bundle.rel(p) for p in bundle.files if p.name == "task.toml"]
     if len(all_task_tomls) == 0:
         findings.append(
@@ -146,6 +123,7 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                 reason="全包未找到 task.toml 配置文件。",
                 remediation="在 workspace/harbor_task/task.toml 提供唯一合法的 Harbor 任务配置。",
                 evidence=[bundle.input_path.name],
+                track="static_056",
             )
         )
     elif len(all_task_tomls) > 1:
@@ -162,6 +140,7 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                 ),
                 remediation="彻底删除归档备份或子目录中多余的 task.toml，仅保留 workspace/harbor_task/task.toml。",
                 evidence=[f"{p}:1" for p in all_task_tomls],
+                track="static_056",
             )
         )
     elif all_task_tomls[0] not in {"workspace/harbor_task/task.toml", "task.toml"}:
@@ -175,10 +154,11 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                 reason=f"当前 task.toml 位于 `{all_task_tomls[0]}`，完整提交包中必须位于 `workspace/harbor_task/task.toml`。",
                 remediation="调整包目录层级使 task.toml 严格位于 workspace/harbor_task/task.toml。",
                 evidence=[f"{all_task_tomls[0]}:1"],
+                track="static_056",
             )
         )
 
-    # Rule 2 (B-C02), Exec #2 (gpu_types / H20), Exec #6 (CPU gpus=0 resource lock)
+    # Rule 2 (B-C02), Exec #2 (gpu_types / H20), Exec #6 (CPU gpus=0 resource lock) -> rollout_rev689
     if bundle.task_toml_path is not None:
         toml_txt = bundle.read_text_safe(bundle.task_toml_path) or ""
         rel_toml = bundle.rel(bundle.task_toml_path)
@@ -199,6 +179,7 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                     ),
                     remediation="删除 task.toml 中所有 docker_image 配置项，以 workspace/harbor_task/environment/Dockerfile 为准。",
                     evidence=[f"{rel_toml}:{docker_img_hits[0][0]}"],
+                    track="rollout_rev689",
                 )
             )
 
@@ -211,7 +192,6 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
             if isinstance(sec.get("environment"), dict):
                 sub_dicts.append(sec["environment"])
             for d in sub_dicts:
-                # Exec #6: CPU stage resource lock -> P1
                 gpus = d.get("gpus")
                 if gpus == 0 and any(k in d for k in ("cpus", "memory_mb", "memory", "cpu")):
                     findings.append(
@@ -227,9 +207,9 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                             ),
                             remediation="若无特殊内存上限科学约束，可移除纯 CPU 段的 cpus / memory_mb 字段以适配平台默认池。",
                             evidence=[f"{rel_toml}:1"],
+                            track="rollout_rev689",
                         )
                     )
-                # Exec #2: gpu_types compatibility with H20 -> missing H20 is P1, including H20 is P2
                 gpu_types = d.get("gpu_types")
                 if isinstance(gpu_types, list) and gpu_types:
                     norm_types = {str(g).upper() for g in gpu_types}
@@ -247,6 +227,7 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                                 ),
                                 remediation="按指引建议直接删除 gpu_types；若确须填写，务必包含 \"H20\"。",
                                 evidence=[f"{rel_toml}:1"],
+                                track="rollout_rev689",
                             )
                         )
                     else:
@@ -260,10 +241,11 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                                 reason="《返修指引 rev 689》执行 #2 建议优先不写 gpu_types；当前已包含 H20，通常兼容。",
                                 remediation="保持包含 H20 或视情况移除 gpu_types。",
                                 evidence=[f"{rel_toml}:1"],
+                                track="rollout_rev689",
                             )
                         )
 
-    # Rule 3 (Build #9 + ICM): Docker Compose -> P1 (requires separate review; DO NOT blindly delete services!)
+    # Rule 3 (Build #9 + ICM): Docker Compose -> rollout_rev689 P1
     compose_names = {"docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"}
     for f in bundle.files:
         if f.name.lower() in compose_names and bundle.rel(f).startswith(bundle.rel_task_root.rstrip("/")):
@@ -280,10 +262,11 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                     ),
                     remediation="若该 Compose 仅为无用残留可删除；若题目确实依赖多服务，请保留并向平台发起单独评审（切勿强删服务）。",
                     evidence=[f"{bundle.rel(f)}:1"],
+                    track="rollout_rev689",
                 )
             )
 
-    # Scan Dockerfiles: Build #4, #6, ICM arch/GPU, Exec #3 CUDA != 12.2
+    # Scan Dockerfiles -> rollout_rev689
     for df in bundle.files:
         if df.name != "Dockerfile" and not df.name.endswith(".Dockerfile"):
             continue
@@ -292,7 +275,6 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
             continue
         rel_df = bundle.rel(df)
 
-        # ICM: Explicit non-linux/amd64 platform -> P0
         non_amd64 = [
             h
             for h in find_regex_lines(txt, r"^\s*FROM\s+.*--platform=(?!linux/amd64\b)[^\s]+", flags=re.IGNORECASE)
@@ -309,10 +291,10 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                     reason=f"{rel_df}:{non_amd64[0][0]} 指定了 `{non_amd64[0][1]}`，ICM 已核验目标架构固定为 `linux/amd64` (x86_64)。",
                     remediation="改为 `linux/amd64`（或移除非 amd64 `--platform` 限定）并确保二进制/wheel 为 x86_64。",
                     evidence=[f"{rel_df}:{non_amd64[0][0]}"],
+                    track="rollout_rev689",
                 )
             )
 
-        # Build #6 + Case 1 + ICM: BuildKit secret mount -> P1 (fails unless pre-declared to platform)
         sec_hits = [h for h in find_regex_lines(txt, r"--mount=type=secret") if not h[1].startswith("#")]
         if sec_hits:
             findings.append(
@@ -328,10 +310,10 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                     ),
                     remediation="先评估密钥是否必要，强烈建议转为离线依赖包；若确需密钥，须提前向平台申报名称与用途。",
                     evidence=[f"{rel_df}:{sec_hits[0][0]}"],
+                    track="rollout_rev689",
                 )
             )
 
-        # Build #4: snapshot.ubuntu.com -> P0 (explicitly forbidden); snapshot.debian.org -> P1 (availability risk)
         snap_ubuntu = [h for h in find_regex_lines(txt, r"snapshot\.ubuntu\.com") if not h[1].startswith("#")]
         if snap_ubuntu:
             findings.append(
@@ -344,6 +326,7 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                     reason=f"{rel_df}:{snap_ubuntu[0][0]} 引用了 `snapshot.ubuntu.com`，《返修指引 rev 689》与 ICM 均明确禁止使用 Ubuntu 时间戳快照。",
                     remediation="改为随包离线 deb 仓库（含原 InRelease 签名索引）或官方发行版固定源。",
                     evidence=[f"{rel_df}:{snap_ubuntu[0][0]}"],
+                    track="rollout_rev689",
                 )
             )
 
@@ -359,10 +342,10 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                     reason=f"{rel_df}:{snap_debian[0][0]} 引用了 `snapshot.debian.org`；虽未被明文禁止，但内场构建曾出现拉取超时或 404。",
                     remediation="若内场构建遇到 404/522，请参考 rev 689 Case 4 转为随包离线 `file:` deb 仓库。",
                     evidence=[f"{rel_df}:{snap_debian[0][0]}"],
+                    track="rollout_rev689",
                 )
             )
 
-        # ICM: Build-time GPU usage -> P1
         gpu_build_hits = [
             h
             for h in find_regex_lines(txt, r"\bnvidia-smi\b|torch\.cuda\.is_available\(\)")
@@ -382,10 +365,10 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                     ),
                     remediation="移除构建期物理 GPU 运行探测；如编译 CUDA 扩展，设置 ENV TORCH_CUDA_ARCH_LIST='8.0;8.6;8.9;9.0' FORCE_CUDA=1。",
                     evidence=[f"{rel_df}:{gpu_build_hits[0][0]}"],
+                    track="rollout_rev689",
                 )
             )
 
-        # Exec #3: CUDA != 12.2 (BOTH < 12.2 and > 12.2, plus cu118/cu121/cu124/cu126 wheels) -> P1 (platform doesn't guarantee compatibility)
         for ln, line in find_regex_lines(txt, r"^\s*FROM\s+.*cuda[:/-](\d+)\.(\d+)", flags=re.IGNORECASE):
             m = re.search(r"cuda[:/-](\d+)\.(\d+)", line, flags=re.IGNORECASE)
             if m:
@@ -404,6 +387,7 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                             ),
                             remediation="如无强绑定依赖，建议对齐 CUDA 12.2 基础镜像（如 nvidia/cuda:12.2.2-cudnn8-devel-ubuntu22.04）。",
                             evidence=[f"{rel_df}:{ln}"],
+                            track="rollout_rev689",
                         )
                     )
 
@@ -426,10 +410,11 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                     ),
                     remediation="核验该 wheel 与内场 CUDA 12.2 驱动及 H20 (sm_90) 的兼容性；若终检报 CUDA 错误请对齐 cu121/cu122 兼容栈。",
                     evidence=[f"{rel_df}:{cu_wheel_hits[0][0]}"],
+                    track="rollout_rev689",
                 )
             )
 
-    # Scan task code (`workspace/harbor_task`) for Linux 5.4 Landlock / unshare / DinD / non-workspace writes / sleep
+    # Scan task code for Linux 5.4 Landlock / unshare / DinD / non-workspace writes / sleep -> rollout_rev689
     if bundle.task_root.is_dir():
         for f in sorted(bundle.task_root.rglob("*")):
             if not f.is_file() or "paper_reproduction" in f.parts:
@@ -442,7 +427,6 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
             if f.suffix.lower() in {".py", ".sh", ".bash", ".c", ".cc", ".cpp", ".rs", ".go"}:
                 scan_txt = strip_python_docstrings_and_comments(txt) if f.suffix.lower() == ".py" else txt
 
-                # Innerfield boundary: Docker-in-Docker / host docker.sock -> P0
                 dind_hits = [
                     h
                     for h in find_regex_lines(
@@ -465,10 +449,10 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                             ),
                             remediation="将计算收敛到当前单容器 sandbox 内的普通子进程中执行。",
                             evidence=[f"{rel_f}:{dind_hits[0][0]}"],
+                            track="rollout_rev689",
                         )
                     )
 
-                # Exec #1 / Case 5: Linux 5.4 Landlock
                 ll_hits = [
                     h
                     for h in find_regex_lines(
@@ -498,13 +482,12 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                                 ),
                                 remediation="按《返修指引》执行 #1 改用 `unshare -Ur`（不重挂 procfs）或 `bubblewrap`，或实现安全降级加可信探针。",
                                 evidence=[f"{rel_f}:{ll_hits[0][0]}"],
+                                track="rollout_rev689",
                             )
                         )
 
-                # Exec #1: unshare namespace table
                 findings.extend(_check_unshare_compatibility(rel_f, scan_txt))
 
-                # Exec #5: Runtime writes to non-/workspace read-only paths (`/root`, `/opt`, `/dev`) in solution/
                 if "solution" in f.parts and f.suffix.lower() in {".py", ".sh", ".bash"}:
                     ro_write_hits = [
                         h
@@ -528,10 +511,10 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                                 ),
                                 remediation="将运行时临时文件、缓存和产物统一写到 `/workspace` 下可写子目录（并可通过环境变量重定向 HOME/TMPDIR）。",
                                 evidence=[f"{rel_f}:{ro_write_hits[0][0]}"],
+                                track="rollout_rev689",
                             )
                         )
 
-                # Exec #7: Hardcoded long sleep >= 60s -> P1
                 if f.suffix.lower() in {".sh", ".bash", ".py"}:
                     for ln, line in find_regex_lines(scan_txt, r"\bsleep(?:\s+|\(\s*)(\d+(?:\.\d+)?)"):
                         if line.startswith("#"):
@@ -548,10 +531,11 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                                     reason=f"{rel_f}:{ln} 含固定长等待 `{line}`，《返修指引 rev 689》执行 #7 要求移除阻塞性强制 sleep。",
                                     remediation="将固定长 sleep 替换为事件就绪轮询或直接移除。",
                                     evidence=[f"{rel_f}:{ln}"],
+                                    track="rollout_rev689",
                                 )
                             )
 
-    # Solver instruction.md leaking author-side 3σ calibration duties -> P1
+    # Solver instruction.md leaking author-side 3σ calibration duties -> rollout_rev689 P1
     inst_path = bundle.task_root / "instruction.md"
     inst_txt = bundle.read_text_safe(inst_path)
     if inst_path.is_file() and inst_txt:
@@ -571,13 +555,14 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                     ),
                     remediation="将 3σ 校准论证移入 paper_reproduction/supplement/，instruction.md 仅保留候选实际评测契约。",
                     evidence=[f"{rel_inst}:{sigma_hits[0][0]}"],
+                    track="rollout_rev689",
                 )
             )
 
-    # G03: Reference normalized score in [0.15, 0.80]
+    # G03: Reference normalized score in [0.15, 0.80] -> static_056 P0
     findings.extend(_check_reference_score_band(bundle))
 
-    # Build #1: Package size (<= 50 GiB P0, 20~50 GiB P1) & build-context single file > 5 GiB (P1 layer risk)
+    # Build #1: Package size (>50 GiB is static_056 P0; 20~50 GiB & >5 GiB layer are rollout_rev689 P1)
     total_bytes = 0
     for f in bundle.files:
         try:
@@ -585,7 +570,6 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
         except OSError:
             continue
         total_bytes += sz
-        # Only files inside workspace/harbor_task/ can enter a Docker image layer (not expert_evidence/)
         if sz > 5 * 1024**3 and bundle.rel(f).startswith(bundle.rel_task_root.rstrip("/")):
             findings.append(
                 GateFinding(
@@ -600,20 +584,22 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                     ),
                     remediation="优先裁剪或分片资产控制在 5 GiB 以内；若不可压缩须在交付说明中明确理由。",
                     evidence=[bundle.rel(f)],
+                    track="rollout_rev689",
                 )
             )
     if total_bytes > 20 * 1024**3:
-        sev = "P0" if total_bytes > 50 * 1024**3 else "P1"
+        is_hard = total_bytes > 50 * 1024**3
         findings.append(
             GateFinding(
                 gate="G4_rollout_rev689",
                 check_id="QA15",
                 rule="image_size",
-                severity=sev,
+                severity="P0" if is_hard else "P1",
                 title=f"题包解包总体积达 {total_bytes / (1024**3):.2f} GiB（硬上限 50 GiB，建议 <=20 GiB）",
-                reason="《返修指引 rev 689》构建 #1 规定题包压缩前体积与镜像体积均不超过 50G。",
+                reason="《返修指引 rev 689》与 0.5.6 规范规定题包压缩前体积与镜像体积均不超过 50G。",
                 remediation="清理非必需中间检查点或重复数据副本；若确实超限须向平台说明原因。",
                 evidence=[bundle.input_path.name],
+                track="static_056" if is_hard else "rollout_rev689",
             )
         )
 
