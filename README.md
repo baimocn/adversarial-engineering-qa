@@ -1,24 +1,98 @@
-# adversarial-engineering-qa (v4.0 Clean-Slate Edition)
+# adversarial-engineering-qa (`v4.3.1` · 双轨反过拟合版)
 
-面向未提交 AutoResearch / Harbor 论文评测题包的**交付前深度质检与多包编排 Skill**（基于飞书平台 `0.5.6-current.1` 静态标准、《返修指引 rev 689》16 条红线、官方原装质检脚本与 38+ 份真实平台质检报告从零构建）。
+面向未提交 AutoResearch / Harbor 论文评测题包的**交付前深度质检与多包编排 Skill**。以官方原装质检脚本为 `L0` 底座，外置五大通用确定性硬闸门（`L1`，严格拆分 `0.5.6-current.1` 静态验收与《返修指引 rev 689》/《ICM 兼容性说明》内场终检双轨），并内嵌映射官方工程六组 + 合同六组的 **L2 四模块闭环对抗精审协议**、单包自愈收敛 Loop 与多题包分域并行 Workflows。
 
-> 旧版 `v2.x ~ v3.3` 代码已完整归档至 `legacy/v3-archive` 分支。
+> - 旧版 `v2.x ~ v3.3` 已归档至 `legacy/v3-archive` 分支。
+> - 已提交题包的飞书盯盘告警与四步最小面返修由姊妹仓库 [`autoresearch-loop`](https://github.com/baimocn/autoresearch-loop) 负责，并在其验证阶段自动联动调用本仓库硬闸门。
+
+---
+
+## 核心架构（`L0 + L1 + L2` · 双轨解耦）
+
+### 1. 双轨分离与严重度一致三档裁决
+为避免内场构建建议污染静态 `0.5.6` 裁决、或低风险卫生项越级造成误阻断，所有闸门与 L2 审计均严格分轨输出 **`PASS | WARN | FAIL`**（`P0 → FAIL`、仅 `P1 → WARN`、仅 `P2` / 0 项 → `PASS`）：
+
+- **轨道一 · `static_056`**：严格对齐官方 `0.5.6-current.1` L0 + 3 项项目必需（`G01 / G03 / B-C03·B-C04`）；
+- **轨道二 · `rollout_rev689`**：独立承接内场构建与 Linux 5.4 沙箱兼容预警（`CUDA != 12.2`、`gpus=0` 显式写死 CPU/内存、题面残留 `3σ`、多键 `reward.json`、Landlock `ENOSYS`、`B-P02`、BuildKit secret、Compose 等）。
+
+### 2. 三层检测体系（零题型硬编码）
+- **L0 · 官方底座实态对接**（`gates/gate_l0_official.py`）：零篡改内嵌并调用 `vendor/official/` 下的 `audit_current.py --prepare-only`、`audit_format_repair.inventory()`（真实透传 `scan_issues` 与 `l0_facts`）及 `package_precheck_v1.2.1/check_package.py`（自动剔除已废止旧 `3.10` 字段并独立统计 `precheck_active_counts`）。
+- **L1 · 五大通用确定性硬闸门**（`gates/run_all_gates.py`，单包 2–13s）：
+  - `G1_056_delta`：双写 reward 禁令、同目录双 reward（`1e-4` 浮点容差并区分显式归档目录）、历史豁免预警、`QA21 provenance.json`、未钉版 `requirements` (`P0`) / `B-P15` 冲突 / 浮动在线 `apt` / 稀疏直接依赖缺传递锁、`B-P14` 离线 `debs/Packages` 对账、`B-C03/B-C04` 官方源与 `bnpm`、Git LFS 空壳指针、数据资产占位声明无实体预警、明文密钥扫描；
+  - `G2_contract_surface`：解析 `.dockerignore` + `Dockerfile` 候选可见面 `V_public`、提取 `tests/` AST 拒绝分支与容量常量、文件名 vs 目录名守卫扩圈、字符 vs 字节口径缝、**5 维资源含磁盘容量声明检查（`QA15`，仅限现行任务合同）**、输出 **`l2_audit_targets`** 四模块目标索引；
+  - `G3_fault_attribution`：`.sh` CRLF 检测、**完整 Python 词法作用域（含 `for/if/with/try/while/match`）嵌套 `def` 晚绑定 `UnboundLocalError` 检测（`P0`）**、**`Popen(PIPE)` 阻塞/轮询早于 `.communicate()` 且无并发排空检测（`P0`）**、**POSIX `mkdtemp(0700)` + 降权子进程父目录穿越权限检测**、可信故障写 `0.0` / 非数值 error 哨兵 / 混用 `-1` 与 `-10`、`tests/test.sh` 启动前清理旧 reward 检查；
+  - `G4_rollout_rev689`：明确分轨 `static_056`（`B-C01` 唯一 `task.toml`、`G03` Reference `[0.15, 0.80]`、`>50 GiB`）与 `rollout_rev689`（`B-C02` 禁 `docker_image`、`snapshot.ubuntu.com`、非 `amd64`、DinD、Linux 5.4 Landlock 含符号常量与降级核查 / `unshare`、`CUDA != 12.2`、Compose、BuildKit secret、非 `/workspace` 写入、`gpus=0` 锁核、题面 `3σ`）；
+  - `G5_replica_sync`：Oracle 入口禁引用 `/tests/` 或 `hidden_*`、`solve.sh` CLI `--flag` 与 `solution/*.py` `argparse` 对齐、跨文件产物路径同步。
+- **L2 · 四模块闭环对抗精审 + 反证防幻觉**（`references/adversarial-prompts.md`）：
+  - 映射官方 `engineering-review` + `delivery-contract-review` 四大通用模块：**`M1_score_paths`**（四结果路径与边界）、**`M2_contract_and_dev`**（反向契约与 `public_eval/` 及 2h 超时预算）、**`M3_deps_and_assets`**（依赖闭包、5 维资源与数据实体）、**`M4_oracle_and_lineage`**（`solution/solve.sh`、`anchors` 同源与 `expert_evidence/best_method/` 现行合同一致性）；
+  - 强制反幻觉铁律：凡报「题面/Starter 未披露 X」必先字面 `grep` 确认原文 0 命中；支持 `workflows/multi_pkg_qa_workflow.py` 开启 `split_l2_modules=True` 四模块并发分治，消除单上下文注意力稀释。
+
+---
+
+## 39 组真实题包基准实测摘要（`v4.2 → v4.3.1`）
+
+在 39 组真实提交包（24 组 `0.5.6 FAIL` + 11 组历史 `LEGACY_OFFICIAL` + 4 组 `LIVE_PASS` 对照包，全量采用 `pi + deepseek-v4.1-flash-1017 --thinking low` 盲测）与全新合成未知领域（分子性质预测）单测上验证：
+
+| 指标 | `v4.2` 基线 | `v4.3.1`（全量二轮校准） | 提升 |
+| :--- | :---: | :---: | :--- |
+| 合成未知领域 + 回归单测 | 8 / 8 | **10 / 10** | 新增分子性质未知领域全不变量与双轨测试 |
+| `G3 PIPE` 规则精确率 / 召回率（39 包） | `TP=0, FP=20` | **`TP=8, FP=0`（100% / 100%）** | 误报清零并升为确定性 `P0` |
+| 24 组 `0.5.6 FAIL` `L0+L1` 根因召回 | `12 / 63`（`19.0%`） | **`23 / 63`（`36.5%`）** | 确定性召回提升 **+91.7%**（覆盖 `15/24` 包） |
+| 24 组 `0.5.6 FAIL` 综合（L0+L1+L2）根因召回 | `13 / 63`（`20.6%`） | **`27 / 63`（`42.9%`）** | 综合精准召回 **2.08×**（覆盖 `17/24 = 70.8%` 包） |
+| 24 组 `0.5.6 FAIL` `pi` 静态误放行（`PASS`） | `7 / 24`（`29.2%`） | **`0 / 24`（`0.0%`）** | **100% 拦截**（`21 FAIL + 3 WARN`） |
+| 4 组 `LIVE_PASS` 静态误阻断（`s056=FAIL`） | `1 / 4`（幻觉） | **`0 / 4`（`0.0%`）** | 全清误杀，且 `C38` 内场轨精准捕获 Linux 5.4 Landlock `P0` |
+| 39 组 `pi` 幻觉率 / 平均耗时 | `1 / 39` · `251.4s` | **`0 / 39` · `202.9s`** | **0 幻觉，提速 19.3%** |
+
+---
 
 ## 目录结构
 
-- `SKILL.md` — Skill 主控协议（强模型路由约束 + 单包自检收敛 Loop + 多包并行 Workflows）
+- `SKILL.md` — Skill 主控协议（v4.3 双轨架构、单包自检收敛 Loop、多包并行编排入口）
 - `vendor/official/` — 零篡改内嵌官方三件套底座（`unified_qa_v0.5.0`、`package_precheck_v1.2.1`、`supplement_audit_v1.0.1`）
-- `gates/` — 五大确定性 Python/AST 硬闸门与统一运行器 `run_all_gates.py`
-- `workflows/` — Antigravity 原生 `multi_pkg_qa_workflow.py`（`run_workflow`）、跨宿主 CLI 状态机 `qa_loopctl.py` 与 ZCode `multi_pkg_qa.dwf.ts`
-- `references/` — 最新政策速查表、L2 强模型三视角对抗提示词与实战踩坑字典
-- `tests/` — 基于真实历史缺陷切片的回归验证套件
+- `gates/` — L0 官方对接 + G1–G5 五大通用确定性硬闸门与统一入口 `run_all_gates.py`
+- `workflows/` — Antigravity 原生 `multi_pkg_qa_workflow.py`（支持 `split_l2_modules=True` 四模块并审）、跨宿主 CLI 状态机 `qa_loopctl.py` 与 ZCode `multi_pkg_qa.dwf.ts`
+- `references/` — L2 四模块对抗审查协议 `adversarial-prompts.md`、双轨红线手册 `policy-056-and-rev689.md` 与实战踩坑字典 `field-pitfalls-catalog.md`
+- `tests/` — 合成未知领域与历史缺陷回归验证套件 `test_gates_regression.py`
+
+---
 
 ## 快速开始
 
 ```bash
-# 单题包 L0+L1 硬闸门自检
-python3 gates/run_all_gates.py /path/to/task.zip --out-dir /tmp/qa_out
+# 1. 单题包 L0+L1 双轨硬闸门自检（保留解包目录供 L2 精审）
+python3 gates/run_all_gates.py /path/to/task.zip --out-dir /tmp/qa_out --keep-prepared
 
-# 多题包并发批处理质检看板
+# 2. 单题包多轮修复收敛状态机
+python3 workflows/qa_loopctl.py loop-init /path/to/task.zip --state-dir /tmp/qa_loop
+python3 workflows/qa_loopctl.py loop-step --state-dir /tmp/qa_loop --keep-prepared
+
+# 3. 多题包并发批处理质检看板
 python3 workflows/qa_loopctl.py batch /path/to/*.zip --out-dir /tmp/qa_batch --jobs 4
+
+# 4. 运行回归与未知领域泛化单测
+python3 tests/test_gates_regression.py -v
 ```
+
+在 Antigravity 中可直接调用多包分域并行工作流：
+
+```python
+run_workflow(
+    ScriptPath="<QA_SKILL_DIR>/workflows/multi_pkg_qa_workflow.py",
+    Description="多题包 L0+L1 双轨并发扫描与 L2 四模块分域对抗精审",
+    Args={
+        "packages": ["/abs/path/pkg1.zip", "/abs/path/pkg2.zip"],
+        "skill_dir": "<QA_SKILL_DIR>",
+        "skip_l2": False,
+        "split_l2_modules": True,
+    },
+)
+```
+
+---
+
+## 版本演进
+
+- **`v4.3.1`**：二次全量 39/39 校准——将已验证 `TP=8/FP=0` 的 `G3 PIPE` 升为 `static_056 P0`；Landlock 检测支持大小写不敏感符号常量并暴露含降级字段的 `rollout P1`；强化 L2 JSON 引号闭合规范。
+- **`v4.3`**：第一性原理双轨重构（`static_056` / `rollout_rev689` 与三档严重度映射）、修复 `L0` 实态透传、补全 `G1–G3` 通用不变量（词法作用域嵌套 `def`、PIPE 并发排空识别、`mkdtemp(0700)` 降权穿越、`QA15` 磁盘合同、传递依赖与资产占位检测）、L2 四模块闭环与强制 `grep` 反幻觉纪律。
+- **`v4.2`**：全面语义对齐官方平台文档，校准 `B-C01..B-C04` 编号与 11 项 `P0/P1` 语义分级。
+- **`v4.0`**：Clean-slate 重构，零篡改内嵌官方底座并建立 L0+L1+L2 分层架构。
