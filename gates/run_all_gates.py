@@ -118,7 +118,7 @@ def audit_single_bundle(input_path: Path, out_dir: Path, keep_prepared: bool = F
                 s056_counts[f.severity] = s056_counts.get(f.severity, 0) + 1
 
         report: dict[str, Any] = {
-            "schema_version": "4.3.0",
+            "schema_version": "4.4.0",
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "bundle_name": input_path.name,
             "input_path": str(input_path),

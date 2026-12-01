@@ -165,7 +165,7 @@ L2_MODULE_SPECS = [
     (
         "M1_score_paths",
         "m1_score_paths",
-        "专注审查 tests/ 四结果路径（Normal 精度/API/权限穿越、Candidate -10 与诊断一致、Trusted 无分非零退出、Interruption 清理与原子落盘时序）及隔离边界。",
+        "专注审查 tests/ 四结果路径（Normal 精度/API/权限穿越、Candidate -10 与诊断一致、Trusted 无分非零退出、Interruption 清理与原子落盘时序）及内场沙箱边界（禁 Landlock、H20 禁新挂 /proc、两步 unshare、共享内核 RLIMIT_NPROC+通用UID+BLAS单线程）。",
     ),
     (
         "M2_contract_and_dev",
@@ -175,12 +175,12 @@ L2_MODULE_SPECS = [
     (
         "M3_deps_and_assets",
         "m3_deps_and_assets",
-        "专注审查 Work/Judge Dockerfile、requirements/constraints 直接与传递依赖真实锁定、5 维资源声明（含磁盘）与角色匹配、以及公开/私有数据实体存在性与隔离。",
+        "专注审查 Work/Judge Dockerfile、requirements/constraints 直接与传递依赖及离线 wheelhouse 真实锁定、5 维资源声明（含磁盘）、task.toml [task].name 与 gpu_types 实际运行卡对齐（0.5.6-current.2）、以及公开/私有数据实体存在性与隔离。",
     ),
     (
         "M4_oracle_and_lineage",
         "m4_oracle_and_lineage",
-        "专注审查 solution/solve.sh 真实执行与路径闭合、anchors B/U/R 同协议同源性，以及 expert_evidence/best_method/、best_selection/reverify 与当前 tests/ 合同的一致性。",
+        "专注审查 solution/solve.sh 真实执行与路径闭合、anchors B/U/R 及训练循环边界 eval()/RNG 消耗顺序与 optimization_evidence 原生 train.log 的同协议同源性（0.5.6-current.2），以及 expert_evidence/best_method/ 与当前 tests/ 合同的一致性。",
     ),
 ]
 

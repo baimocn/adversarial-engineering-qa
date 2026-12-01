@@ -17,7 +17,10 @@ import ast
 from pathlib import Path
 import re
 
-from common import GateFinding, TaskBundle, find_regex_lines
+from common import GateFinding, TaskBundle, find_regex_lines, strip_python_docstrings_and_comments
+
+
+ANSI_ESCAPE_RX = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _extract_workspace_paths(text: str) -> set[str]:
@@ -99,6 +102,127 @@ def _check_oracle_cli_flags(bundle: TaskBundle, solve_sh: Path, solve_txt: str) 
                                 )
                             )
         logical = ""
+    return findings
+
+
+def _logs_show_eval_before_final_train(bundle: TaskBundle) -> list[str]:
+    """Check whether formal calibration logs in `optimization_evidence/{baseline_runs,reference_runs}/`
+    record periodic `eval` BEFORE `train` at the final step (indicating boundary eval ran inside the loop
+    prior to the final step's sampling/update)."""
+    ev_logs: list[str] = []
+    for p in bundle.files:
+        if p.name not in {"train.log", "run.log"}:
+            continue
+        rel_p = bundle.rel(p)
+        if not rel_p.startswith("optimization_evidence/"):
+            continue
+        parts = Path(rel_p).parts
+        if not any(seg in parts for seg in ("baseline_runs", "reference_runs")):
+            continue
+        if any(any(m in seg.lower() for m in ("_retired", "superseded", "historical")) for seg in parts):
+            continue
+        raw = bundle.read_text_safe(p, max_bytes=4 * 1024 * 1024)
+        if not raw:
+            continue
+        clean = ANSI_ESCAPE_RX.sub("", raw)
+        # Match any step/iter marker where `eval ... <N>` immediately precedes `train ... <N>` at the end of training
+        pairs = re.findall(
+            r"(?:^|\n)\s*eval\b[^\n]*?\b([1-9][0-9,]{2,})\b[^\n]*\n\s*train\b[^\n]*?\b\1\b",
+            clean,
+            flags=re.IGNORECASE,
+        )
+        if pairs:
+            ev_logs.append(f"{rel_p}:1")
+    return ev_logs
+
+
+def _check_calibration_boundary_eval_order(bundle: TaskBundle) -> list[GateFinding]:
+    """Universal 0.5.6-current.2 `current.calibration_boundary_eval_order` check (`G03 / QA02 / QA03 / QA04 / QA13 / QA19`):
+    Detects when active training loop code in `solution/` or `environment/starter/` suppresses/defers the final
+    boundary evaluation (`step < ...steps` guard on periodic `eval`) across the final sampling/gradient update
+    WITHOUT saving & restoring RNG state (`get_rng_state` / `set_rng_state` / `fork_rng`), diverging from
+    either a calibrated `workspace/reference/` loop or formal `optimization_evidence/` training logs."""
+    findings: list[GateFinding] = []
+    if not bundle.task_root.is_dir():
+        return findings
+
+    cand_roots = [
+        bundle.task_root / "solution",
+        bundle.task_root / "environment" / "starter",
+    ]
+    ref_root = bundle.source_root / "workspace" / "reference"
+    log_ev = _logs_show_eval_before_final_train(bundle)
+
+    defer_guard_rx = re.compile(
+        r"\bif\b[^\n:]*\beval(?:_next|_flag|_due)?\b[^\n:]*<\s*[A-Za-z0-9_.]*(?:steps|max_steps|total_steps|num_steps|epochs)\b"
+    )
+    rng_save_rx = re.compile(
+        r"\bfork_rng\b|\bget_rng_state\b|\bset_rng_state\b|\brandom\.getstate\b|\brandom\.setstate\b|\bbit_generator\.state\b"
+    )
+
+    offending: list[tuple[str, int]] = []
+    ref_evidence: list[str] = []
+
+    for croot in cand_roots:
+        if not croot.is_dir():
+            continue
+        for py_f in sorted(croot.rglob("*.py")):
+            txt = bundle.read_text_safe(py_f)
+            if not txt:
+                continue
+            cleaned = strip_python_docstrings_and_comments(txt)
+            # Must contain both a training loop and an eval method/call that touches env or RNG
+            if "def eval" not in cleaned and ".eval(" not in cleaned:
+                continue
+            if rng_save_rx.search(cleaned):
+                continue
+            hits = find_regex_lines(cleaned, defer_guard_rx)
+            if not hits:
+                continue
+
+            # Confirm eval() shares env or consumes RNG (or check reference / formal logs)
+            touches_env_or_rng = bool(
+                re.search(r"self\.env\.(?:reset|step)\s*\(|np\.random\.|torch\.randn|random\.", cleaned)
+            )
+            rel_sub = py_f.relative_to(croot)
+            ref_differs = False
+            if ref_root.is_dir():
+                ref_cand = ref_root / rel_sub
+                ref_txt = bundle.read_text_safe(ref_cand)
+                if ref_txt and not defer_guard_rx.search(strip_python_docstrings_and_comments(ref_txt)):
+                    ref_differs = True
+                    ref_ev = f"{bundle.rel(ref_cand)}:1"
+                    if ref_ev not in ref_evidence:
+                        ref_evidence.append(ref_ev)
+
+            if touches_env_or_rng and (ref_differs or log_ev):
+                offending.append((bundle.rel(py_f), hits[0][0]))
+
+    if offending:
+        ev = [f"{p}:{ln}" for p, ln in offending] + ref_evidence[:2] + log_ev[:3]
+        findings.append(
+            GateFinding(
+                gate="G5_replica_sync",
+                check_id="G03",
+                rule="reference_calibration",
+                severity="P0",
+                title=(
+                    "训练循环将边界评测推迟跨过末步采样/更新且未隔离 RNG，破坏历史校准同协议等价性 "
+                    "(0.5.6-current.2 `current.calibration_boundary_eval_order`)"
+                ),
+                reason=(
+                    f"{', '.join(f'{p}:{ln}' for p, ln in offending)} 通过 `< ...steps` 条件抑制了末步边界 `eval()` 并将其推迟至循环之后，"
+                    "但 `eval()` 复用了共享环境或消耗全局随机数且未保存/恢复 RNG 状态，与校准参考或 `optimization_evidence/` 原生日志"
+                    "（先 `eval` 后末步采样/`train`）的随机数及环境轨迹不一致，导致历史三 seed 锚点无法证明当前代码同协议 G03。"
+                ),
+                remediation=(
+                    "在 `solution/` 与 `environment/starter/` 训练循环内恢复与校准锚点一致的边界 `eval()`/RNG 顺序（切勿跨过末次采样/更新）；"
+                    "如需让公开 Dev 读取完成末次更新后的最终模型，可在循环彻底退出且不再更新参数后另补一次最终 `eval()`。"
+                ),
+                evidence=ev[:6],
+                track="static_056",
+            )
+        )
     return findings
 
 
@@ -218,5 +342,58 @@ def run_gate_replica_sync(bundle: TaskBundle) -> list[GateFinding]:
                     evidence=[f"{bundle.rel(solve_sh)}:1"],
                 )
             )
+
+    # 4. Check calibration boundary eval / RNG order equivalence (0.5.6-current.2 G03)
+    findings.extend(_check_calibration_boundary_eval_order(bundle))
+
+    # 5. Cross-check GPU model declarations in `instruction.md` vs `task.toml` `gpu_types` (0.5.6-current.2 QA05/QA11)
+    if inst_txt and bundle.task_toml_path is not None:
+        declared_gpus: list[str] = []
+        for sec_name in ("environment", "agent", "verifier"):
+            sec = cfg.get(sec_name)
+            if isinstance(sec, dict):
+                for sub in (sec, sec.get("environment") if isinstance(sec.get("environment"), dict) else {}):
+                    gtypes = sub.get("gpu_types")
+                    if isinstance(gtypes, list):
+                        for g in gtypes:
+                            if isinstance(g, str) and g.strip():
+                                declared_gpus.append(g.strip().upper())
+        if declared_gpus:
+            known_gpu_rx = re.compile(
+                r"\b(H20|H100|H800|A100|A800|L20|L40S?|V100|RTX\s*\d{4}(?:\s*(?:SUPER|TI))?)\b",
+                re.IGNORECASE,
+            )
+            rel_inst = bundle.rel(inst_path)
+            rel_toml = bundle.rel(bundle.task_toml_path)
+            for ln_i, raw_ln in enumerate(inst_txt.splitlines(), start=1):
+                if re.search(r"未实测|历史|旧版|never\s+tested|historical", raw_ln, re.IGNORECASE):
+                    continue
+                if not re.search(r"\bGPU\b|显存|卡型|gpu_types", raw_ln, re.IGNORECASE):
+                    continue
+                mentioned = [re.sub(r"\s+", " ", m.group(1)).upper() for m in known_gpu_rx.finditer(raw_ln)]
+                contradicted = [
+                    mg for mg in mentioned if not any(mg == dg or dg.startswith(mg + "-") for dg in declared_gpus)
+                ]
+                if contradicted:
+                    findings.append(
+                        GateFinding(
+                            gate="G5_replica_sync",
+                            check_id="QA05",
+                            rule="task_contract",
+                            severity="P0",
+                            title=(
+                                f"instruction.md 声明的 GPU 卡型 ({', '.join(contradicted)}) 与 task.toml gpu_types 不一致 "
+                                "(0.5.6-current.2 `task_contract.gpu_declaration_mismatch`)"
+                            ),
+                            reason=(
+                                f"{rel_inst}:{ln_i} 向候选者声明了 `{', '.join(contradicted)}`，"
+                                f"但 `{rel_toml}` 实际生效的 `gpu_types` 为 `{sorted(set(declared_gpus))}`，公开资源合同与生效配置冲突。"
+                            ),
+                            remediation=f"同步 `{rel_inst}:{ln_i}` 的 GPU 句使其与 `{rel_toml}` 的 `gpu_types` 完全一致。",
+                            evidence=[f"{rel_inst}:{ln_i}", f"{rel_toml}:1"],
+                            track="static_056",
+                        )
+                    )
+                    break
 
     return findings

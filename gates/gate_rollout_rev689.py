@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Gate 4 (Feishu Build & Rollout Repair Guide rev 689 + ICM + Innerfield Boundary Gate, v4.3):
-Dual-track separation (v4.3):
+"""Gate 4 (Feishu Build & Rollout Repair Guide rev 727 + Native Harbor TaskConfig + Innerfield Sandbox Gate, v4.4):
+Dual-track separation (v4.4):
 - `track="static_056"`: Items that are ALSO mandatory in Official 0.5.6 static QA (`B-C01` unique task.toml,
   `G03` Reference normalized band `[0.15, 0.80]`, and `>50 GiB` total image/bundle limit).
-- `track="rollout_rev689"`: Innerfield build & Linux 5.4 rollout readiness items (`B-C02 docker_image`,
-  `snapshot.ubuntu.com`, `snapshot.debian.org`, `non-amd64`, BuildKit secret, Docker Compose, build-time GPU,
-  `CUDA != 12.2` & non-`cu122` wheels, DinD, Linux 5.4 Landlock/`unshare`, non-`/workspace` writes, long `sleep`,
-  `gpus=0` CPU/RAM lock, `gpu_types`, solver `3σ` hygiene, `>5 GiB` single file layer / `20~50 GiB` size warning).
+- `track="rollout_rev689"`: Innerfield build & sandbox rollout readiness items aligned with《返修指引 rev 727》
+  (CPU `5.10.135+` / H20 `5.15.152.bsk.10-amd64`), Native Harbor `TaskConfig` (`[task].name` `<org>/<name>`),
+  `B-C02 docker_image`, `snapshot.ubuntu.com`, `snapshot.debian.org`, `non-amd64`, BuildKit secret, Docker Compose,
+  build-time GPU, `CUDA != 12.2` & non-`cu122` wheels, DinD, Landlock `ENOSYS`, H20 `/proc` mount rejection (`unshare --mount-proc` /
+  `bwrap --proc /proc` / `mount -t proc`), 2-step `unshare(CLONE_NEWUSER)` -> `uid_map/gid_map` -> `unshare(CLONE_NEWNS)`,
+  shared-kernel `RLIMIT_NPROC` + common UID + unpinned BLAS threads `EAGAIN (errno=11)`, non-`/workspace` writes,
+  long `sleep`, `gpus=0` CPU/RAM lock, `gpu_types` `H20` coverage, solver `3σ` hygiene, and `>5 GiB` layer size.
 """
 from __future__ import annotations
 
@@ -54,11 +57,20 @@ def _check_reference_score_band(bundle: TaskBundle) -> list[GateFinding]:
     return findings
 
 
-def _check_unshare_compatibility(rel_f: str, scan_txt: str) -> list[GateFinding]:
-    findings: list[GateFinding] = []
-    has_fallback = bool(re.search(r"\bEPERM\b|\bfallback\b|bwrap|bubblewrap|audit_only|skipped", scan_txt, re.IGNORECASE))
+HARBOR_ORG_NAME_RX = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*/[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+COMMON_SHARED_UIDS = {0, 1000, 1001, 10000, 10001, 65534}
 
-    for ln, line in find_regex_lines(scan_txt, r"\bunshare\b"):
+
+def _check_unshare_compatibility(rel_f: str, scan_txt: str) -> list[GateFinding]:
+    """Check CLI `unshare`, `bwrap`/`bubblewrap`, `mount -t proc`, and Python/C `unshare()` compatibility
+    against《返修指引 rev 727》live sandbox probe matrix (CPU 5.10.135+ & H20 5.15.152.bsk.10-amd64)."""
+    findings: list[GateFinding] = []
+    has_fallback = bool(
+        re.search(r"\bEPERM\b|\bEACCES\b|\bfallback\b|audit_only|skipped", scan_txt, re.IGNORECASE)
+    )
+
+    # 1. CLI `unshare` flags
+    for ln, line in find_regex_lines(scan_txt, r"(?<![A-Za-z0-9_.\"])unshare\b(?!\s*\()"):
         if line.startswith("#") or line.startswith("//"):
             continue
         if "--mount-proc" in line:
@@ -68,12 +80,12 @@ def _check_unshare_compatibility(rel_f: str, scan_txt: str) -> list[GateFinding]
                     check_id="H03",
                     rule="runtime_failure",
                     severity="P1" if has_fallback else "P0",
-                    title="unshare 使用了 --mount-proc（内场 Linux 5.4 沙箱拒绝重挂 procfs）",
+                    title="unshare 使用了 --mount-proc（内场沙箱拒绝新挂载 procfs）",
                     reason=(
                         f"{rel_f}:{ln} 调用了 `unshare ... --mount-proc`；"
-                        "《返修指引 rev 689》执行 #1 实测新 PID namespace 可以创建，但新 procfs 挂载被内场沙箱拒绝。"
+                        "《返修指引 rev 727》执行 #1 实测新 PID namespace 可以创建，但新 procfs 挂载被内场沙箱拒绝。"
                     ),
-                    remediation="移除 `--mount-proc`，改用 `unshare -Ur`（按需加 `-m/-n/-p` 且不重挂 procfs）或 `bubblewrap`。",
+                    remediation="移除 `--mount-proc`，改用不挂载新 `/proc` 的 `unshare -Ur` 或 `bubblewrap`。",
                     evidence=[f"{rel_f}:{ln}"],
                     track="rollout_rev689",
                 )
@@ -88,22 +100,229 @@ def _check_unshare_compatibility(rel_f: str, scan_txt: str) -> list[GateFinding]
         )
         has_user_ns = ("U" in short_flags) or ("--user" in long_flags)
         if needs_user_ns and not has_user_ns:
+            bwrap_fb = has_fallback or bool(re.search(r"\bbwrap\b|bubblewrap", scan_txt))
+            findings.append(
+                GateFinding(
+                    gate="G4_rollout_rev689",
+                    check_id="H03",
+                    rule="runtime_failure",
+                    severity="P1" if bwrap_fb else "P0",
+                    title="unshare 单独创建受限命名空间未配合 -U/-Ur（内场实测必报 EPERM）",
+                    reason=(
+                        f"{rel_f}:{ln} 调用了 `{line}`，但未启用 `-U`/`-Ur`（user namespace）；"
+                        "《返修指引 rev 727》实测表确认在 CPU 与 H20 沙箱中不先建 user namespace 直接建挂载/PID/网络等命名空间均返回 `EPERM`。"
+                    ),
+                    remediation="在 unshare 参数中加入 `-Ur`（或改用不挂新 `/proc` 的 `bubblewrap`）。",
+                    evidence=[f"{rel_f}:{ln}"],
+                    track="rollout_rev689",
+                )
+            )
+
+    # 2. `bwrap` / `bubblewrap` mounting a new `/proc` (`--proc /proc`) -> H20 sandbox rejects! (`rev 727` probe table)
+    bwrap_proc_hits = [
+        h
+        for h in find_regex_lines(scan_txt, r"(?:\bbwrap\b|bubblewrap)[^\n]*--proc\b|--proc\s+['\"]?/proc\b")
+        if not h[1].startswith("#") and not h[1].startswith("//")
+    ]
+    if bwrap_proc_hits and re.search(r"\bbwrap\b|bubblewrap", scan_txt):
+        findings.append(
+            GateFinding(
+                gate="G4_rollout_rev689",
+                check_id="H03",
+                rule="runtime_failure",
+                severity="P1" if has_fallback else "P0",
+                title="bubblewrap (bwrap) 挂载了新 /proc（H20 沙箱实测在挂载 /proc 时被拒绝）",
+                reason=(
+                    f"{rel_f}:{bwrap_proc_hits[0][0]} 在 `bwrap` 参数中使用了 `--proc /proc`；"
+                    "《返修指引 rev 727》H20 (`5.15.152.bsk.10-amd64`) 探针实测确认：bubblewrap 创建命名空间并新挂载 `/proc` 在 H20 沙箱被拒绝，"
+                    "不挂载新 `/proc` 的文件隔离方案方可成功通过。"
+                ),
+                remediation="从 `bwrap` 调用中移除 `--proc /proc`（如需只读绑定宿主 `/proc` 仅在允许时用 `--ro-bind /proc /proc` 或完全不挂新 `/proc`）。",
+                evidence=[f"{rel_f}:{bwrap_proc_hits[0][0]}"],
+                track="rollout_rev689",
+            )
+        )
+
+    # 3. Shell / Python / C mounting a new `procfs` (`mount -t proc` or `mount(..., "proc", ...)`)
+    proc_mount_hits = [
+        h
+        for h in find_regex_lines(
+            scan_txt,
+            r"\bmount\s+-t\s+proc\b|\bmount\s*\([^)\n]*['\"]proc['\"]\s*,\s*['\"]/proc\b",
+        )
+        if not h[1].startswith("#") and not h[1].startswith("//")
+    ]
+    if proc_mount_hits:
+        findings.append(
+            GateFinding(
+                gate="G4_rollout_rev689",
+                check_id="H03",
+                rule="runtime_failure",
+                severity="P1" if has_fallback else "P0",
+                title="检测到显式挂载新 procfs（H20 与内场沙箱拒绝新挂载 /proc）",
+                reason=(
+                    f"{rel_f}:{proc_mount_hits[0][0]} 尝试挂载新 `proc` 文件系统 (`{proc_mount_hits[0][1]}`)；"
+                    "《返修指引 rev 727》明确指出新 procfs 挂载在 H20 沙箱会被拒绝。"
+                ),
+                remediation="移除新挂载 `procfs` 操作，仅使用私有 `tmpfs` + `bind mount` + 只读 `remount` 实现文件隔离。",
+                evidence=[f"{rel_f}:{proc_mount_hits[0][0]}"],
+                track="rollout_rev689",
+            )
+        )
+
+    # 4. Python/C `unshare(...)` syscall without `CLONE_NEWUSER` or single-call `CLONE_NEWUSER | CLONE_NEWNS` without uid_map
+    syscall_unshare_hits = [
+        h
+        for h in find_regex_lines(scan_txt, r"(?:os\.unshare|\.unshare|(?<!def\s)\bunshare)\s*\([^)]*CLONE_NEW")
+        if not h[1].startswith("#") and not h[1].startswith("//")
+    ]
+    if syscall_unshare_hits:
+        has_newuser_anywhere = bool(re.search(r"CLONE_NEWUSER|0x10000000", scan_txt))
+        has_uid_map = bool(re.search(r"/proc/self/uid_map|uid_map", scan_txt))
+        if not has_newuser_anywhere:
             findings.append(
                 GateFinding(
                     gate="G4_rollout_rev689",
                     check_id="H03",
                     rule="runtime_failure",
                     severity="P1" if has_fallback else "P0",
-                    title="unshare 单独创建受限命名空间未配合 -U/-Ur（内场必报 EPERM）",
+                    title="系统调用 unshare() 创建命名空间但未先创建 CLONE_NEWUSER（内场必报 EPERM）",
                     reason=(
-                        f"{rel_f}:{ln} 调用了 `{line}`，但未启用 `-U`/`-Ur`（user namespace）；"
-                        "《返修指引 rev 689》执行 #1 实测表确认单独使用 `-m/-p/-n/-i/-u/-C/-T` 全部返回 `EPERM`，必须配合 `-Ur`。"
+                        f"{rel_f}:{syscall_unshare_hits[0][0]} 调用了 `unshare(...)` 但未见 `CLONE_NEWUSER`；"
+                        "《返修指引 rev 727》实测直接创建挂载等命名空间在 CPU 与 H20 沙箱均返回 `EPERM`。"
                     ),
-                    remediation="在 unshare 参数中加入 `-Ur`（或改用 `bubblewrap`）。",
-                    evidence=[f"{rel_f}:{ln}"],
+                    remediation="采用两步法：① `unshare(CLONE_NEWUSER)`；② 写 `/proc/self/setgroups` (`deny`)、`uid_map`、`gid_map`；③ 再 `unshare(CLONE_NEWNS)`。",
+                    evidence=[f"{rel_f}:{syscall_unshare_hits[0][0]}"],
                     track="rollout_rev689",
                 )
             )
+        else:
+            combined_single = [
+                h for h in syscall_unshare_hits if "CLONE_NEWUSER" in h[1] and "CLONE_NEWNS" in h[1]
+            ]
+            if combined_single or not has_uid_map:
+                ln_hit = combined_single[0][0] if combined_single else syscall_unshare_hits[0][0]
+                findings.append(
+                    GateFinding(
+                        gate="G4_rollout_rev689",
+                        check_id="H03",
+                        rule="runtime_failure",
+                        severity="P1",
+                        title="系统调用 unshare() 未按两步法先写 uid_map/gid_map 再创建挂载命名空间",
+                        reason=(
+                            f"{rel_f}:{ln_hit} 在单次调用中合并了 `CLONE_NEWUSER | CLONE_NEWNS` 或未写入 `/proc/self/uid_map`；"
+                            "《返修指引 rev 727》探针验证要求：先创建 user namespace 并完成 UID/GID 映射后，再创建 mount namespace 执行私有 tmpfs/bind/只读 remount。"
+                        ),
+                        remediation="拆分为两步：① `unshare(CLONE_NEWUSER)` -> 写 `setgroups`/`uid_map`/`gid_map`；② `unshare(CLONE_NEWNS)`。",
+                        evidence=[f"{rel_f}:{ln_hit}"],
+                        track="rollout_rev689",
+                    )
+                )
+
+    return findings
+
+
+def _check_rlimit_nproc_shared_uid_hazard(rel_f: str, scan_txt: str) -> list[GateFinding]:
+    """Universal shared-kernel container `RLIMIT_NPROC` + common UID + unpinned thread-pool hazard detector:
+    In containers sharing the host kernel without an isolated user namespace (`CLONE_NEWUSER`), Linux counts
+    `RLIMIT_NPROC` tasks (processes + OS threads) per real UID across the ENTIRE host machine!
+    1. Setting a tiny `RLIMIT_NPROC` (`<= 64`, e.g. `1`) in parent/`preexec_fn` before `exec` or on a shared UID
+       (`1000`, `10000`, `10001`, `65534`/`nobody`), or without pinning OpenMP/BLAS threads to `1`, deterministically
+       triggers `BlockingIOError: [Errno 11]` (`EAGAIN`) on multi-tenant high-core hosts (`P0`).
+    2. Setting moderate `RLIMIT_NPROC` alongside generic UID (`nobody`/`65534`/`1000`/`10000`/`10001`) without
+       `CLONE_NEWUSER` or without `OMP_NUM_THREADS=1` / `OPENBLAS_NUM_THREADS=1` / `MKL_NUM_THREADS=1` risks
+       host-wide cross-container UID exhaustion (`P1`)."""
+    findings: list[GateFinding] = []
+    nproc_hits = [
+        h
+        for h in find_regex_lines(scan_txt, r"\bRLIMIT_NPROC\b|\bulimit\s+-u\b")
+        if not h[1].startswith("#") and not h[1].startswith("//")
+    ]
+    if not nproc_hits:
+        return findings
+
+    ln0, line0 = nproc_hits[0]
+    has_isolated_userns = bool(re.search(r"CLONE_NEWUSER|unshare\s+-[A-Za-z]*U|\bbwrap\b|bubblewrap", scan_txt))
+
+    # Extract numeric soft limit if statically visible
+    soft_limit: int | None = None
+    m_py = re.search(r"RLIMIT_NPROC\s*,\s*[\(\[]\s*(\d+)\b", scan_txt)
+    if m_py:
+        soft_limit = int(m_py.group(1))
+    else:
+        m_sh = re.search(r"\bulimit\s+-u\s+(\d+)\b", scan_txt)
+        if m_sh:
+            soft_limit = int(m_sh.group(1))
+
+    # Check if a common/generic non-isolated UID is used (`1000`, `1001`, `10000`, `10001`, `65534`, `nobody`)
+    used_uids = {int(u) for u in re.findall(r"(?:setresuid|setuid|uid\s*=)\s*\(?\s*(\d+)\b", scan_txt)}
+    uses_nobody_name = bool(re.search(r"getpwnam\s*\(\s*['\"]nobody['\"]|user\s*=\s*['\"]nobody['\"]", scan_txt))
+    uses_common_uid = bool(used_uids & COMMON_SHARED_UIDS) or uses_nobody_name
+
+    # Check if set in parent / preexec_fn before child Python startup
+    in_parent_or_preexec = bool(
+        re.search(r"\bpreexec_fn\b", scan_txt)
+        or (re.search(r"\b(?:Popen|execv[ep]?|subprocess\.run)\b", scan_txt) and "RLIMIT_NPROC" in scan_txt)
+    )
+
+    # Check whether OpenMP / OpenBLAS / MKL thread counts are explicitly pinned to 1 (shell, dict, subscript, or setdefault)
+    pins_blas_threads = all(
+        re.search(rf"{var}['\"\]]*\s*[:=,]\s*['\"]?1\b", scan_txt)
+        for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+    )
+
+    is_tiny_limit = soft_limit is not None and soft_limit <= 64
+    if is_tiny_limit and (in_parent_or_preexec or (uses_common_uid and not has_isolated_userns) or not pins_blas_threads):
+        findings.append(
+            GateFinding(
+                gate="G4_rollout_rev689",
+                check_id="H04",
+                rule="runtime_failure",
+                severity="P0",
+                title=(
+                    f"检测到极低进程/线程数上限 RLIMIT_NPROC={soft_limit} 叠加宿主机共享 UID 或父进程预置 "
+                    "(终检必现 `BlockingIOError: [Errno 11]` 无分风险)"
+                ),
+                reason=(
+                    f"{rel_f}:{ln0} 将 `RLIMIT_NPROC`/`ulimit -u` 设为 `{soft_limit}`"
+                    + ("，且在父进程/`preexec_fn` 启动子进程前设置" if in_parent_or_preexec else "")
+                    + ("，并使用通用 UID 在无独立 userns 的宿主机间共享进程计数" if (uses_common_uid and not has_isolated_userns) else "")
+                    + ("，且未完整钉死 OMP/OPENBLAS/MKL 单线程环境变量" if not pins_blas_threads else "")
+                    + "。内场多核宿主容器在共享用户空间下按整机统计同一 UID 的全部进程与线程数，触顶后子进程启动或导入 numpy/torch 即抛 `Errno 11 (EAGAIN)` 导致正式评分缺失。"
+                ),
+                remediation=(
+                    "① 若无 `CLONE_NEWUSER`，将降权候选用户改为题目专用高 UID（同步 `tests/Dockerfile` 的 `useradd -u`），避免与宿主机 `1000/10001/65534` 撞号；"
+                    "② 删除父进程/`preexec_fn` 中的 `RLIMIT_NPROC`，改由候选进程启动成功后、加载候选代码前自行调用（并预留合理线程余量）；"
+                    "③ 在导入 `numpy`/`scipy`/`torch` 之前显式设置 `OMP_NUM_THREADS=1`、`OPENBLAS_NUM_THREADS=1`、`MKL_NUM_THREADS=1`。"
+                ),
+                evidence=[f"{rel_f}:{ln0}"],
+                track="rollout_rev689",
+            )
+        )
+    elif (uses_common_uid and not has_isolated_userns) or not pins_blas_threads:
+        lim_desc = str(soft_limit) if soft_limit is not None else "动态值"
+        findings.append(
+            GateFinding(
+                gate="G4_rollout_rev689",
+                check_id="H04",
+                rule="runtime_failure",
+                severity="P1",
+                title=f"检测到 RLIMIT_NPROC ({lim_desc}) 配合通用共享 UID 或未锁定 BLAS 线程池（终检并发 EAGAIN 隐患）",
+                reason=(
+                    f"{rel_f}:{ln0} 设置了 `RLIMIT_NPROC` ({lim_desc})"
+                    + ("，并在无独立 userns 时切换到通用 UID（如 `nobody`/`65534`/`10001`）按整台宿主机共享计数" if (uses_common_uid and not has_isolated_userns) else "")
+                    + ("，且未同时将 `OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS`/`MKL_NUM_THREADS` 限制为 `1`（128 核宿主机默认拉起大量线程计入 NPROC）" if not pins_blas_threads else "")
+                    + "，高并发终检时易触发 `BlockingIOError: [Errno 11]`。"
+                ),
+                remediation=(
+                    "改用 `CLONE_NEWUSER` 隔离用户空间或换用题目专用高 UID，将 `OMP_NUM_THREADS=1`、`OPENBLAS_NUM_THREADS=1`、`MKL_NUM_THREADS=1` 置于科学计算库导入前，"
+                    "并避免在 `preexec_fn`/父进程中过早收紧 `RLIMIT_NPROC`。"
+                ),
+                evidence=[f"{rel_f}:{ln0}"],
+                track="rollout_rev689",
+            )
+        )
+
     return findings
 
 
@@ -184,6 +403,46 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
             )
 
         cfg: dict[str, Any] = bundle.task_config
+
+        # Native Harbor `TaskConfig` (`PackageInfo.name`): when `[task]` table exists, `name` is required & must match `<org>/<name>`
+        task_tbl = cfg.get("task")
+        if isinstance(task_tbl, dict):
+            raw_tname = task_tbl.get("name")
+            if not isinstance(raw_tname, str) or not raw_tname.strip():
+                findings.append(
+                    GateFinding(
+                        gate="G4_rollout_rev689",
+                        check_id="B-C01",
+                        rule="harbor_format",
+                        severity="P0",
+                        title="task.toml 的 [task] 表缺失原生 Harbor 必填的 name 字段（prepare 阶段必败）",
+                        reason=(
+                            f"{rel_toml} 定义了 `[task]` 表但未填写 `name`；原生 Harbor `TaskConfig` 校验会直接抛 "
+                            "`task.name Field required` 并拒绝提交镜像构建（真实终检阻断案例）。"
+                        ),
+                        remediation=f"在 {rel_toml} 的 `[task]` 下补齐 `<org>/<name>` 格式的 `name`（例如 `autoresearch/task_id`）。",
+                        evidence=[f"{rel_toml}:1"],
+                        track="rollout_rev689",
+                    )
+                )
+            elif not HARBOR_ORG_NAME_RX.match(raw_tname.strip()):
+                findings.append(
+                    GateFinding(
+                        gate="G4_rollout_rev689",
+                        check_id="B-C01",
+                        rule="harbor_format",
+                        severity="P0",
+                        title=f"task.toml 的 [task].name={raw_tname!r} 缺少 `<org>/` 组织名前缀（Harbor prepare 必败）",
+                        reason=(
+                            f"{rel_toml} 中 `[task].name` 不符合原生 Harbor `TaskConfig` 要求的 `<org>/<name>` 格式，"
+                            "准备阶段配置解析将直接报错退出（真实终检阻断案例）。"
+                        ),
+                        remediation=f"将 `[task].name` 改为合法唯一的 `<org>/<name>`（例如 `autoresearch/{raw_tname.strip()}`）。",
+                        evidence=[f"{rel_toml}:1"],
+                        track="rollout_rev689",
+                    )
+                )
+
         for sec_name in ("environment", "agent", "verifier"):
             sec = cfg.get(sec_name)
             if not isinstance(sec, dict):
@@ -203,7 +462,7 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                             title="CPU 阶段（gpus=0）在 task.toml 中显式指定了 CPU/内存规格",
                             reason=(
                                 f"{rel_toml} 的 `{sec_name}` 段设置了 `gpus = 0` 且指定了 CPU/内存数值；"
-                                "《返修指引 rev 689》执行 #6 建议纯 CPU 任务不写 CPU 相关配置（平台默认分配 32核 & 64GB）。"
+                                "《返修指引 rev 727》执行 #6 建议纯 CPU 任务不写 CPU 相关配置（平台默认分配 32核 & 64GB）。"
                             ),
                             remediation="若无特殊内存上限科学约束，可移除纯 CPU 段的 cpus / memory_mb 字段以适配平台默认池。",
                             evidence=[f"{rel_toml}:1"],
@@ -223,23 +482,9 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                                 title=f"task.toml `{sec_name}` 的 gpu_types={gpu_types} 未包含 H20（内场卡型不兼容高危）",
                                 reason=(
                                     f"{rel_toml} 显式限制了 `gpu_types = {gpu_types}` 且未涵盖 H20；"
-                                    "《返修指引 rev 689》执行 #2 明确提示其余卡型兼容性无法保证，可能触发 device_type 不满足错误。"
+                                    "《返修指引 rev 727》执行 #2 明确提示务必兼容 H20，其余卡型兼容性无法保证。"
                                 ),
-                                remediation="按指引建议直接删除 gpu_types；若确须填写，务必包含 \"H20\"。",
-                                evidence=[f"{rel_toml}:1"],
-                                track="rollout_rev689",
-                            )
-                        )
-                    else:
-                        findings.append(
-                            GateFinding(
-                                gate="G4_rollout_rev689",
-                                check_id="H03",
-                                rule="resource_limit",
-                                severity="P2",
-                                title=f"task.toml `{sec_name}` 显式填写了 gpu_types（已含 H20，指引建议可省略）",
-                                reason="《返修指引 rev 689》执行 #2 建议优先不写 gpu_types；当前已包含 H20，通常兼容。",
-                                remediation="保持包含 H20 或视情况移除 gpu_types。",
+                                remediation='按《返修指引 rev 727》改为 `gpu_types = ["H20", "<实际使用卡型>"]`（若无实际卡型证据要求也可省略 `gpu_types`）。',
                                 evidence=[f"{rel_toml}:1"],
                                 track="rollout_rev689",
                             )
@@ -505,6 +750,7 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
                         )
 
                 findings.extend(_check_unshare_compatibility(rel_f, scan_txt))
+                findings.extend(_check_rlimit_nproc_shared_uid_hazard(rel_f, scan_txt))
 
                 if "solution" in f.parts and f.suffix.lower() in {".py", ".sh", ".bash"}:
                     ro_write_hits = [

@@ -470,6 +470,136 @@ def apply_ll():
             self.assertNotIn("safe_mkdtemp_nobody", joined)
             self.assertNotIn("数值实质不一致", joined)
 
+    def test_v44_current2_rev727_and_rlimit_nproc_general_invariants(self) -> None:
+        """Unseen synthetic time-series task verifying ALL v4.4 invariants & anti-FP guards (zero task overfitting)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ht = _make_minimal_bundle(root)
+
+            # 1. [task] missing `name` (P0) + gpu_types=["H20", "L20"] vs formal A100-SXM4-80GB result.json (static_056 P0)
+            (ht / "task.toml").write_text(
+                '[task]\ntitle = "Synthetic Forecasting"\n'
+                '[environment]\ngpus = 1\ngpu_types = ["H20", "L20"]\nstorage_mb = 16384\n'
+                '[agent]\ntimeout_sec = 3600\n'
+                '[verifier]\ntimeout_sec = 600\n',
+                encoding="utf-8",
+            )
+            b_run = root / "optimization_evidence" / "baseline_runs" / "seed_0"
+            r_run = root / "optimization_evidence" / "reference_runs" / "seed_0"
+            b_run.mkdir(parents=True)
+            r_run.mkdir(parents=True)
+            (b_run / "result.json").write_text(
+                json.dumps({"hardware": {"nvidia_smi_gpu_names": ["NVIDIA A100-SXM4-80GB"]}}),
+                encoding="utf-8",
+            )
+            (r_run / "result.json").write_text(
+                json.dumps({"hardware": {"nvidia_smi_gpu_names": ["NVIDIA A100-SXM4-80GB"]}}),
+                encoding="utf-8",
+            )
+            # Formal log shows `eval step 5000` BEFORE `train step 5000`
+            (r_run / "train.log").write_text(
+                "train step 4500 loss 0.2\neval step 5000 metric 0.81\ntrain step 5000 loss 0.19\n",
+                encoding="utf-8",
+            )
+            # Solution trainer defers boundary eval (`if eval_due and step < cfg.max_steps:`) without RNG save/restore
+            (ht / "solution" / "runner.py").write_text(
+                "import numpy as np\n"
+                "class Runner:\n"
+                "    def eval(self): return np.random.randn()\n"
+                "    def fit(self, cfg):\n"
+                "        eval_due = True\n"
+                "        for step in range(cfg.max_steps + 1):\n"
+                "            if eval_due and step < cfg.max_steps:\n"
+                "                self.eval()\n",
+                encoding="utf-8",
+            )
+
+            # 2. Offline `--no-index --find-links /wheels -r requirements.txt` missing pinned package
+            wdir = ht / "environment" / "wheels"
+            wdir.mkdir(parents=True)
+            (wdir / "numpy-1.26.4-cp311-cp311-manylinux_2_17_x86_64.whl").write_bytes(b"PK")
+            (ht / "environment" / "requirements.txt").write_text(
+                "numpy==1.26.4\nscipy==1.13.1\n",
+                encoding="utf-8",
+            )
+            (ht / "environment" / "Dockerfile").write_text(
+                "FROM nvidia/cuda:12.2.2-cudnn8-devel-ubuntu22.04\n"
+                "COPY wheels /wheels\n"
+                "COPY requirements.txt /tmp/requirements.txt\n"
+                "RUN pip install --no-index --find-links /wheels -r /tmp/requirements.txt\n",
+                encoding="utf-8",
+            )
+
+            # 3. H20 bwrap `--proc /proc` (P0) + RLIMIT_NPROC=1 with shared UID 10001 in preexec_fn (P0)
+            (ht / "tests" / "bad_iso.py").write_text(
+                "import os, resource, subprocess\n"
+                "def run_bwrap():\n"
+                "    subprocess.run(['bwrap', '--ro-bind', '/', '/', '--proc', '/proc', 'python3', 'x.py'])\n"
+                "def run_nproc():\n"
+                "    def _pre():\n"
+                "        resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))\n"
+                "        os.setuid(10001)\n"
+                "    subprocess.Popen(['python3', 'cand.py'], preexec_fn=_pre)\n",
+                encoding="utf-8",
+            )
+
+            b_bad = load_bundle(root)
+            f1_bad = run_gate_056_delta(b_bad)
+            f4_bad = run_gate_rollout_rev689(b_bad)
+            f5_bad = run_gate_replica_sync(b_bad)
+
+            self.assertTrue(any("current.actual_gpu_declaration_conflict" in f.title and f.severity == "P0" for f in f1_bad))
+            self.assertTrue(any("离线 pip wheelhouse 缺失" in f.title and f.severity == "P0" for f in f1_bad))
+            self.assertTrue(any("current.calibration_boundary_eval_order" in f.title and f.severity == "P0" for f in f5_bad))
+            self.assertTrue(any("缺失原生 Harbor 必填的 name 字段" in f.title and f.severity == "P0" for f in f4_bad))
+            self.assertTrue(any("bubblewrap (bwrap) 挂载了新 /proc" in f.title and f.severity == "P0" for f in f4_bad))
+            self.assertTrue(any("RLIMIT_NPROC=1" in f.title and f.severity == "P0" for f in f4_bad))
+
+            # 4. Now repair ALL 6 issues cleanly -> verify ZERO findings (anti-false-positive check!)
+            (ht / "task.toml").write_text(
+                '[task]\nname = "forecast/synth01"\ntitle = "Synthetic Forecasting"\n'
+                '[environment]\ngpus = 1\ngpu_types = ["H20", "A100-SXM4-80GB"]\nstorage_mb = 16384\n'
+                '[agent]\ntimeout_sec = 3600\n'
+                '[verifier]\ntimeout_sec = 600\n',
+                encoding="utf-8",
+            )
+            (wdir / "scipy-1.13.1-cp311-cp311-manylinux_2_17_x86_64.whl").write_bytes(b"PK")
+            (ht / "solution" / "runner.py").write_text(
+                "import numpy as np\n"
+                "class Runner:\n"
+                "    def eval(self): return np.random.randn()\n"
+                "    def fit(self, cfg):\n"
+                "        eval_due = True\n"
+                "        for step in range(cfg.max_steps + 1):\n"
+                "            if eval_due:\n"
+                "                self.eval()\n"
+                "        self.eval()\n",
+                encoding="utf-8",
+            )
+            # Replace bad_iso.py with compliant 2-step unshare + dedicated high UID 42199 + pinned BLAS threads
+            (ht / "tests" / "bad_iso.py").write_text(
+                "import os, resource\n"
+                "os.environ['OMP_NUM_THREADS'] = '1'\n"
+                "os.environ['OPENBLAS_NUM_THREADS'] = '1'\n"
+                "os.environ['MKL_NUM_THREADS'] = '1'\n"
+                "def enter_2step_userns():\n"
+                "    os.unshare(os.CLONE_NEWUSER)\n"
+                "    open('/proc/self/setgroups', 'w').write('deny')\n"
+                "    open('/proc/self/uid_map', 'w').write('0 42199 1')\n"
+                "    open('/proc/self/gid_map', 'w').write('0 42199 1')\n"
+                "    os.unshare(os.CLONE_NEWNS)\n"
+                "    resource.setrlimit(resource.RLIMIT_NPROC, (128, 128))\n",
+                encoding="utf-8",
+            )
+
+            b_ok = load_bundle(root)
+            all_ok = [
+                *run_gate_056_delta(b_ok),
+                *run_gate_rollout_rev689(b_ok),
+                *run_gate_replica_sync(b_ok),
+            ]
+            self.assertEqual(all_ok, [], msg=[f.to_dict() for f in all_ok])
+
 
 if __name__ == "__main__":
     unittest.main()

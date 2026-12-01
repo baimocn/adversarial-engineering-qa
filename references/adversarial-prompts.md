@@ -1,7 +1,7 @@
-# L2 四模块闭环深度语义对抗精审协议（v4.3 · 严格对齐官方 0.5.6 六组 + 合同六组）
+# L2 四模块闭环深度语义对抗精审协议（v4.4 · 严格对齐官方 0.5.6-current.2 + 返修指引 rev 727）
 
 > **核心原则（反过拟合 & 反幻觉 & 双轨分离）**：
-> 1. **双轨分离不混判**：优先聚焦轨道一 **`static_056`**（官方 `0.5.6-current.1` L0 + 3 项项目必需：`G01/G03/B-C03·C04`）；轨道二 **`rollout_rev689`**（`CUDA != 12.2`、纯 CPU 锁核、题面 `3σ`、`reward.json` 多键、`snapshot.debian.org` 等内场构建/Linux 5.4 预警）单独归档，**绝不让 `rollout_rev689` 预警项占用主审查轮数或混淆 `static_056_decision`**。
+> 1. **双轨分离不混判**：优先聚焦轨道一 **`static_056`**（官方 `0.5.6-current.2` L0 + 3 项项目必需：`G01/G03/B-C03·C04`）；轨道二 **`rollout_rev689`**（对齐《返修指引 rev 727》与原生 Harbor `TaskConfig`：`[task].name`、H20 禁新挂 `/proc`、两步 `unshare`、共享内核 `RLIMIT_NPROC + 通用 UID + BLAS 线程` `EAGAIN`、Landlock `ENOSYS`、`CUDA != 12.2`、纯 CPU 锁核、题面 `3σ`、`reward.json` 多键等内场构建/运行预警）单独归档，**绝不让 `rollout_rev689` 预警项占用主审查轮数或混淆 `static_056_decision`**。
 > 2. **强制反证防幻觉铁律**：
 >    - 凡准备上报「题面/Starter 未披露 X」的缺陷，**必须先对 `instruction.md` 与 `environment/starter/` 执行字面检索（`grep`）确认 0 命中**，严禁仅凭速读印象臆断未披露；
 >    - 凡准备上报代码/库 API/依赖/权限缺陷，**必须核对实际代码行号、上下文及同目录 `requirements*.txt` / `Dockerfile` 原文**；
@@ -31,9 +31,9 @@
 3. **路径 3 · 可信侧/基础设施故障隔离（无分 + 非零退出）**：
    - 候选导入前或可信侧专属阶段的故障（可信目录创建/拷贝 `ENOSPC/EIO`、可信测量脚本缺失、子进程 `hello`/租约握手失败、可信 `env.reset()/env.step()` 异常、私有资产缺失、沙盒建立失败）是否严格返回**无正式 reward + 非零退出**？
    - 严禁把可信故障误判为候选 `-10`，严禁向正式 `reward.json` 写 `0.0` 或非数值 `{"error": ...}` 哨兵对象！
-4. **路径 4 · 中断、清理与落盘时序 + 防作弊边界**：
+4. **路径 4 · 中断、清理与落盘时序 + 防作弊与沙箱兼容边界**：
    - `tests/test.sh` 是否在调用任何评分脚本之前最先清理残留的正式 `reward.json`/`reward.txt`？正式 `reward` 是否严格在所有后置校验与诊断写完之后作为最后一步原子落盘（避免中途 `set -e` 失败留下脏分）？
-   - 隔离边界是否存在软失败/缺回退泄漏（如子进程先导入候选再收紧敏感路径权限、只读卷 `chmod` 失败不阻断、候选输出文本可伪造免责、同进程 `import` 候选可劫持可信评分）？
+   - 隔离边界是否存在软失败/缺回退泄漏或内场沙箱自爆风险（如子进程先导入候选再收紧敏感路径权限、只读卷 `chmod` `EROFS` 未延后由可信隐藏探针校验、使用内场不支持的 Landlock、在 H20 沙箱挂载新 `/proc` 如 `bwrap --proc /proc` / `unshare --mount-proc`、未按两步法先 `unshare(CLONE_NEWUSER)` 写 `uid_map/gid_map` 再 `unshare(CLONE_NEWNS)`、或在共享内核无 userns 时对通用 UID 如 `1000/10001/65534` 预置低 `RLIMIT_NPROC` 且未钉死 `OMP/OPENBLAS/MKL_NUM_THREADS=1` 触发 `Errno 11`）？
 
 ---
 
@@ -51,10 +51,12 @@
 
 ### 模块 M3：`dependency_lock` + `resource_alignment` + `data_assets` 构建与资产闭合（`H03 / QA15 / F07 / B-C03·C04`）
 围绕 `l2_audit_targets.m3_deps_and_assets`（`Dockerfile`、`requirements*.txt`、`constraints*.txt`、`tests/hidden_assets/*`、`tests/private/*`）：
-1. **必要依赖真实锁定（直接 + 传递）**：
-   - 检查 Work 与 Verifier 两侧 `Dockerfile` 实际消费的安装链：基础镜像/系统 `apt` 包是否锁定（浮动在线源无 `=version`）、Python `requirements*.txt` 与 `constraints*.txt` 是否覆盖必要直接及传递运行依赖（是否存在高扇出库实际导入但传递依赖未入有效锁、或存在包内 `freeze` 文件却未被 `Dockerfile` 消费）？
-2. **5 维资源声明完整性（含磁盘）与角色对齐**：
-   - 核对 Work 与 Judge 两侧的 GPU/显存、CPU、RAM、**磁盘容量**、Timeout 是否在 `task.toml` 或 `instruction.md` 有效声明；检查是否存在 `gpus=0` 却在代码中硬性 `assert torch.cuda.is_available()` 等角色错配。
+1. **必要依赖真实锁定（直接 + 传递 + 离线闭包）**：
+   - 检查 Work 与 Verifier 两侧 `Dockerfile` 实际消费的安装链：基础镜像/系统 `apt` 包是否锁定（浮动在线源无 `=version`）、Python `requirements*.txt` 与 `constraints*.txt` 是否覆盖必要直接及传递运行依赖（是否存在高扇出库实际导入但传递依赖未入有效锁、离线 `--no-index --find-links` 缺失已钉版 `.whl`、或目标 Python 次版本在 PyPI 上存在新约束冲突）？
+2. **5 维资源声明完整性（含磁盘）与实际运行 GPU 对齐（`0.5.6-current.2`）**：
+   - 核对 Work 与 Judge 两侧的 GPU/显存、CPU、RAM、**磁盘容量**、Timeout 是否在 `task.toml` 或 `instruction.md` 有效声明；检查是否存在 `gpus=0` 却在代码中硬性 `assert torch.cuda.is_available()` 等角色错配；
+   - **必查实际 GPU 声明一致性（`current.actual_gpu_declaration_conflict`）**：若正式 B/R `result.json`（`hardware.nvidia_smi_gpu_names`）或 `task.toml` 耗时依据记录了专家实际运行卡型（如 `RTX 4080 SUPER` / `A100`），申请 GPU 的段若配置 `gpu_types` 必须为 `["H20", "<实际使用卡型>"]`（严禁保留与实测证据相悖的占位卡如 `["H20", "L20"]`）。
+   - 同时检查原生 Harbor `TaskConfig`：若 `task.toml` 声明了 `[task]` 表，是否具备符合 `<org>/<name>` 格式的必填 `name` 字段。
 3. **数据资产实体与私密边界**：
    - 确认公开与私有数据实体真实随包存在（非仅留 `README` / `inject_contract.json` 占位符或空 LFS 指针），且私有测试标签未通过 `environment/Dockerfile` 或包内公开目录泄漏。
 
@@ -64,12 +66,14 @@
 围绕 `l2_audit_targets.m4_oracle_and_lineage`（`solution/*`、`expert_evidence/best_method/*`、`expert_evidence/best_selection*`、`expert_evidence/reverify/*`、`optimization_evidence/*`、`paper_reproduction/supplement/*`）：
 1. **Oracle 入口可执行性与输出对齐（`H01 / H02`）**：
    - 逐行检查 `solution/solve.sh`：路径创建/删除逻辑（如 `rm -rf OUT_DIR` 后父目录是否重建、源与目标同目录是否自毁）、CLI 参数与目标脚本 `argparse` 是否对齐、输出目录是否严格落在 Verifier 读取位置（而非子目录错位）、Oracle 产物与源码是否同源对应（而非仅拷产物却留 Starter 源码）。
-2. **锚点 `B / U / R` 与校准协议同源性（`G03 / QA02 / QA13`）**：
-   - 核对 `anchors` 中的 `B / U / R` 数值、归一化公式与方向、数据切分（Dev vs Hidden）、随机种子协议（如固定 seed vs `1000+seed`）、数据装载容量/覆盖协议（如旧 15k 环形覆盖 vs 现全量扩容）、以及当前 `solution` 训练超参/TTA/读出方式与历史 Reference 校准运行是否真实同协议等价。
+2. **锚点 `B / U / R` 与校准协议/边界 RNG 顺序同源性（`G03 / QA02 / QA04 / QA13 / QA19`）**：
+   - 核对 `anchors` 中的 `B / U / R` 数值、归一化公式与方向、数据切分（Dev vs Hidden）、随机种子协议（如固定 seed vs `1000+seed`）、数据装载容量/覆盖协议（如旧环形覆盖 vs 现全量扩容），以及当前 `solution` / `starter` 训练超参、TTA、读出方式与历史 Reference 校准运行是否真实同协议等价；
+   - **必查校准边界评测与 RNG 消耗顺序（`current.calibration_boundary_eval_order`）**：对照 `optimization_evidence/{baseline_runs,reference_runs}/` 原生 `train.log` 中周期 `eval` 与 `train`/更新的先后次序，检查后续修补是否把循环内边界 `eval()`（例如 `step == max_steps`）移到了末次环境采样/梯度更新之后——只要 `eval()` 复用了同一 `env`（`reset/step`）或消耗全局随机数（`torch.randn`/`np.random.*`/`random.*`）且未保存恢复 RNG 状态，跨过末次采样/更新即构成真实训练协议变更（`static_056 P0`），必须恢复循环内原边界顺序，并在全部更新彻底结束后另补最终模型评测。
 3. **交付全链路身份与当前合同一致性（`delivery_lineage · QA21 / H04`）**：
-   - **必查 `expert_evidence/best_method/` 与 `best_selection.json` / `MAPPING.md` / `reverify/`**：
+   - **必查 `expert_evidence/best_method/`、`run_summary.json` 与 `best_selection.json` / `MAPPING.md` / `reverify/`（`QA21 / QA18`）**：
      - 声明的 winner 方法实现与 `best_method/` 代码是否实质一致（非方法错配或把重算分冒充原始正式入口分）？
-     - **关键复核**：若在干净输出目录运行 `expert_evidence/best_method/`，其产出是否能通过**当前最新版 `tests/` 合同**（是否缺失当前新增必交文件如 `provenance.json` / `inference.json`，或源码 AST 是否违反当前 `contract_policy` 冻结摘要）？
+     - **方法选择来源防污染核查（`QA18 · lineage.current_adoption_of_hidden_feedback_selected_method`）**：检查历史 Agent/最佳方法筛选时所用的公开/开发数据是否包含现行 Hidden 样本（如先在未切分全集筛选方法、后切分 Hidden）；若存在重叠污染，任何「两侧对称污染」或「事后干净重跑」均不能洗白方法选择偏差——必须将受污染轮次及同源 rerun 统一标为 `historical_invalid`（`best_method_rerun_passed: false` 或撤出采用声明），仅以独立未受污染的 Oracle / 正式 B-R 证据作为当前采用依据！
+     - **现行合同复核**：若当前确实采用 `expert_evidence/best_method/`，在干净输出目录运行后其产出是否能通过**当前最新版 `tests/` 合同**（是否缺失当前新增必交文件如 `provenance.json` / `inference.json`，或源码 AST 是否违反当前 `contract_policy` 冻结摘要）？
 
 ---
 

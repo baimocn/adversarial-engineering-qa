@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Gate 1 (0.5.0 -> 0.5.6 Delta, Official B-C03/B-C04 Sources & Dependency Closure Gate, v4.3):
+"""Gate 1 (0.5.0 -> 0.5.6-current.2 Delta, Official B-C03/B-C04 Sources & Dependency Closure Gate, v4.4):
 Strictly aligned with verbatim official `current-standard-policy.md`, `delivery-contract-review.md`,
-`platform-audit.md` (B-C03/B-C04/B-P02), `ICM`, and `rev 689` Cases 2/3/4.
+`platform-audit.md` (B-C03/B-C04/B-P02/B-P07/B-P15), `0.5.6-current.2` (`current.actual_gpu_declaration_conflict`),
+`ICM`, and `rev 727` Cases 2/3/4 & Exec #2.
 
-Dual-track separation (v4.3):
-- `track="static_056"`: Official 0.5.6-current.1 L0 + Project Required rules (`H04` active reward protocol,
-  `QA21` provenance, `B-P15`/`B-P14`/`H03` dependency lock & transitive closure, `B-C03`/`B-C04` official sources,
-  `F07` data assets & Git LFS pointers, `QA20` hardcoded secrets).
+Dual-track separation (v4.4):
+- `track="static_056"`: Official 0.5.6-current.2 L0 + Project Required rules (`H04` active reward protocol,
+  `QA21` provenance, `H03/QA15/F06` actual GPU declaration alignment against formal run evidence,
+  `B-P15`/`B-P14`/`B-P07`/`H03` dependency lock, offline wheelhouse & transitive closure,
+  `B-C03`/`B-C04` official sources, `F07` data assets & Git LFS pointers, `QA20` hardcoded secrets).
 - `track="rollout_rev689"`: Innerfield build/rollout advisories (`B-P02` trusted=yes / InRelease, multi-key
   `reward.json`, historical superseded dual-reward hygiene, `chmod 777`, `curl | sh`).
 """
@@ -263,11 +265,12 @@ def _check_dockerfile_dependency_lock_completeness(bundle: TaskBundle, df: Path,
                 )
             )
 
-    # 2. Sparse direct-only requirements.txt without transitive lock / constraints
+    # 2. Sparse direct-only requirements.txt without transitive lock / constraints / offline --no-index
     df_dir = df.parent
     has_constraints_in_df = bool(re.search(r"\s(?:-c|--constraint)\s+\S+", df_text))
     has_no_deps_in_df = "--no-deps" in df_text
-    if not has_constraints_in_df and not has_no_deps_in_df:
+    has_no_index_in_df = "--no-index" in df_text
+    if not has_constraints_in_df and not has_no_deps_in_df and not has_no_index_in_df:
         for ln, cmd in logical_cmds:
             if not re.search(r"\bpip3?\s+install\b", cmd):
                 continue
@@ -441,6 +444,386 @@ def _check_placeholder_hidden_assets(bundle: TaskBundle) -> list[GateFinding]:
                     track="static_056",
                 )
             )
+    return findings
+
+
+def _normalize_gpu_model_token(raw: str) -> str:
+    """Normalize GPU model strings from `nvidia-smi` / `task.toml` into canonical comparable tokens.
+    Examples:
+      'NVIDIA GeForce RTX 4080 SUPER, 32760 MiB' -> 'RTX 4080 SUPER'
+      'RTX 4080 SUPER 32GB, 6 concurrent runs'   -> 'RTX 4080 SUPER'
+      'NVIDIA A100-SXM4-80GB'                    -> 'A100-SXM4-80GB'
+      'Tesla V100-SXM2-32GB'                     -> 'V100-SXM2-32GB'
+    """
+    s = raw.split(",", 1)[0].split(";", 1)[0].split("(", 1)[0].strip()
+    s = re.sub(r"^(?:NVIDIA\s+GeForce\s+|NVIDIA\s+RTX\s+(?=A\d)|NVIDIA\s+|Tesla\s+|Quadro\s+)", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+\d+\s*(?:GB|GiB|MB|MiB)\b.*$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip().upper()
+    return s
+
+
+def _gpu_tokens_match(declared: str, actual: str) -> bool:
+    d = _normalize_gpu_model_token(declared)
+    a = _normalize_gpu_model_token(actual)
+    if not d or not a:
+        return False
+    if d == a:
+        return True
+    # Allow family match like declared 'A100' vs actual 'A100-SXM4-80GB' (but NOT 'RTX 4080' vs 'RTX 4090' or 'L20' vs 'RTX 4080 SUPER')
+    if a.startswith(d + "-") or d.startswith(a + "-"):
+        return True
+    return False
+
+
+def _check_actual_gpu_declaration_alignment(bundle: TaskBundle) -> list[GateFinding]:
+    """Universal 0.5.6-current.2 `current.actual_gpu_declaration_conflict` check (`H03 / QA15 / QA17 / F06`):
+    When formal B/R run `result.json` files record `hardware.nvidia_smi_gpu_names` (or `matches_declared_gpu_types=False`),
+    or `task.toml` explicitly records a measured GPU field (`gpu_measured` / `actual_gpu`), verify that GPU-requesting
+    sections (`gpus > 0`) in `task.toml` that declare `gpu_types` include the actual GPU model (e.g. `["H20", "<actual_gpu>"]`)
+    rather than an unrelated placeholder like `["H20", "L20"]`.
+    """
+    findings: list[GateFinding] = []
+    if bundle.task_toml_path is None:
+        return findings
+
+    cfg = bundle.task_config
+    rel_toml = bundle.rel(bundle.task_toml_path)
+    archived_markers = {"_retired", "superseded", "historical", "raw_result_json", "nop_trial", "nop_full", "smoke"}
+
+    actual_gpus: dict[str, list[str]] = {}  # canonical_token -> [evidence_paths]
+
+    # 1. Inspect formal B/R `result.json` structured hardware records
+    for p in bundle.files:
+        if p.name != "result.json":
+            continue
+        rel_p = bundle.rel(p)
+        low_parts = {seg.lower() for seg in Path(rel_p).parts}
+        if low_parts & archived_markers or any(
+            any(m in seg.lower() for m in archived_markers) for seg in Path(rel_p).parts
+        ):
+            continue
+        if not (
+            rel_p.startswith("optimization_evidence/")
+            or "paper_reproduction/supplement/" in rel_p
+        ):
+            continue
+        if not any(seg in Path(rel_p).parts for seg in ("baseline_runs", "reference_runs")):
+            continue
+        txt = bundle.read_text_safe(p)
+        if not txt:
+            continue
+        try:
+            obj = json.loads(txt)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        hw = obj.get("hardware")
+        if isinstance(hw, dict):
+            names = hw.get("nvidia_smi_gpu_names")
+            if isinstance(names, str):
+                names = [names]
+            if isinstance(names, list):
+                for raw_n in names:
+                    if isinstance(raw_n, str):
+                        tok = _normalize_gpu_model_token(raw_n)
+                        if tok and "VGPU" not in tok and "H20" not in tok:
+                            actual_gpus.setdefault(tok, []).append(f"{rel_p}:1")
+        # Also extract structured GPU model from `training.device` (e.g. "cuda (RTX 3080 Ti 12GB)")
+        tr = obj.get("training")
+        if isinstance(tr, dict) and isinstance(tr.get("device"), str):
+            m_dev = re.search(r"((?:RTX|GTX|A100|A800|H100|H800|V100|L20|L40S?|T4)[A-Za-z0-9\s-]*)", tr["device"], re.IGNORECASE)
+            if m_dev:
+                tok = _normalize_gpu_model_token(m_dev.group(1))
+                if tok and "VGPU" not in tok and "H20" not in tok:
+                    actual_gpus.setdefault(tok, []).append(f"{rel_p}:1")
+
+    # 2. Inspect explicit structured `gpu_measured` / `actual_gpu` keys inside `task.toml`
+    def _scan_toml_measured_gpu(d: object) -> None:
+        if isinstance(d, dict):
+            for k, v in d.items():
+                if k.lower() in {"gpu_measured", "actual_gpu", "measured_gpu"} and isinstance(v, str):
+                    tok = _normalize_gpu_model_token(v)
+                    if tok and "VGPU" not in tok and "H20" not in tok:
+                        actual_gpus.setdefault(tok, []).append(f"{rel_toml}:1")
+                else:
+                    _scan_toml_measured_gpu(v)
+
+    _scan_toml_measured_gpu(cfg)
+    if not actual_gpus:
+        return findings
+
+    # 3. Cross-check against GPU-enabled sections in `task.toml` that declare `gpu_types`
+    role_sections: list[tuple[str, dict[str, object]]] = []
+    for sec_name in ("environment", "agent", "verifier"):
+        sec = cfg.get(sec_name)
+        if isinstance(sec, dict):
+            role_sections.append((f"[{sec_name}]", sec))
+            sub_env = sec.get("environment")
+            if isinstance(sub_env, dict):
+                role_sections.append((f"[{sec_name}.environment]", sub_env))
+
+    mismatched_roles: list[str] = []
+    for label, sec in role_sections:
+        gpus = sec.get("gpus")
+        gpu_types = sec.get("gpu_types")
+        if not isinstance(gpus, int) or isinstance(gpus, bool) or gpus <= 0:
+            continue
+        if not isinstance(gpu_types, list) or not gpu_types:
+            continue
+        # Check if ANY declared gpu_type matches ANY authoritative actual GPU
+        matched = any(
+            _gpu_tokens_match(str(decl), act_tok)
+            for decl in gpu_types
+            for act_tok in actual_gpus
+        )
+        if not matched:
+            mismatched_roles.append(f"{label}.gpu_types={gpu_types!r}")
+
+    if mismatched_roles:
+        actual_list = sorted(actual_gpus.keys())
+        ev_paths: list[str] = [f"{rel_toml}:1"]
+        for tok in actual_list:
+            for ep in actual_gpus[tok][:3]:
+                if ep not in ev_paths:
+                    ev_paths.append(ep)
+        findings.append(
+            GateFinding(
+                gate="G1_056_delta",
+                check_id="H03",
+                rule="task_contract",
+                severity="P0",
+                title=(
+                    f"task.toml 声明的 gpu_types 与正式校准/耗时实测 GPU ({', '.join(actual_list)}) 冲突 "
+                    "(0.5.6-current.2 `current.actual_gpu_declaration_conflict`)"
+                ),
+                reason=(
+                    f"{rel_toml} 中 {'; '.join(mismatched_roles)} 未包含已提交正式 B/R `result.json` "
+                    f"(`hardware.nvidia_smi_gpu_names`) 或 `gpu_measured` 证实的实际运行卡型 `{actual_list}`。"
+                    "现行 `0.5.6-current.2` 与《返修指引 rev 727》要求 `gpu_types` 首项保留 `H20`、第二项如实填写专家实际使用卡型。"
+                ),
+                remediation=(
+                    f"将 {rel_toml} 中申请 GPU 角色的 `gpu_types` 改为 `[\"H20\", \"{actual_list[0]}\"]` 并同步相邻卡型说明"
+                    "（保留原 B/R/U 分数与时间预算，无需换卡重跑）。"
+                ),
+                evidence=ev_paths[:6],
+                track="static_056",
+            )
+        )
+    return findings
+
+
+def _extract_wheelhouse_packages(wheel_dir: Path) -> dict[str, set[str]]:
+    """Collect PEP-503 normalized `{pkg_name: {versions}}` from local `*.whl` and source archives in `wheel_dir`."""
+    avail: dict[str, set[str]] = {}
+    if not wheel_dir.is_dir():
+        return avail
+    for f in wheel_dir.iterdir():
+        if not f.is_file():
+            continue
+        name = f.name
+        if name.endswith(".whl"):
+            parts = name[:-4].split("-")
+            if len(parts) >= 5:
+                pkg = _norm_pep503(parts[0])
+                ver = parts[1]
+                avail.setdefault(pkg, set()).add(ver)
+        else:
+            for suf in (".tar.gz", ".tgz", ".zip", ".tar.bz2"):
+                if name.endswith(suf):
+                    stem = name[: -len(suf)]
+                    m = re.match(r"^(.+)-([0-9][A-Za-z0-9_.+!-]*)$", stem)
+                    if m:
+                        avail.setdefault(_norm_pep503(m.group(1)), set()).add(m.group(2))
+                    break
+    return avail
+
+
+def _check_offline_wheelhouse_completeness(bundle: TaskBundle, df: Path, df_text: str) -> list[GateFinding]:
+    """Universal offline pip closure check (`B-P07 / B-P15`):
+    When a Dockerfile runs `pip install ... --no-index ... --find-links <dir> -r <req>`, verify that every
+    unconditionally pinned `pkg==ver` in `<req>` exists in the copied local wheelhouse directory."""
+    findings: list[GateFinding] = []
+    rel_df = bundle.rel(df)
+    if not rel_df.startswith(bundle.rel_task_root.rstrip("/")):
+        return findings
+
+    # Map container destination paths -> local source dirs from COPY/ADD instructions
+    df_dir = df.parent
+    dest_to_src_dir: dict[str, Path] = {}
+    logical_cmds: list[tuple[int, str]] = []
+    buf = ""
+    start_ln = 1
+    for ln, raw in enumerate(df_text.splitlines(), start=1):
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if not buf:
+            start_ln = ln
+        if s.endswith("\\"):
+            buf += s[:-1] + " "
+            continue
+        buf += s
+        m_cp = re.match(r"^(?:COPY|ADD)\s+(.*)$", buf, flags=re.IGNORECASE)
+        if m_cp:
+            rest = re.sub(r"--\S+\s*", "", m_cp.group(1)).strip()
+            toks = rest.split()
+            if len(toks) >= 2:
+                src_cand = (df_dir / toks[0].strip("'\"")).resolve()
+                if src_cand.is_dir():
+                    dest_to_src_dir[toks[-1].strip("'\"").rstrip("/")] = src_cand
+        logical_cmds.append((start_ln, buf))
+        buf = ""
+
+    for ln, cmd in logical_cmds:
+        for seg in re.split(r"&&|\|\||;", cmd):
+            if not re.search(r"\bpip3?\s+install\b", seg) or "--no-index" not in seg:
+                continue
+            m_fl = re.search(r"(?:-f|--find-links)(?:=|\s+)([^\s;&|]+)", seg)
+            if not m_fl:
+                continue
+            fl_dest = m_fl.group(1).strip("'\"").rstrip("/")
+            wheel_dir = dest_to_src_dir.get(fl_dest)
+            if wheel_dir is None:
+                cand_local = df_dir / Path(fl_dest).name
+                if cand_local.is_dir():
+                    wheel_dir = cand_local
+            if wheel_dir is None or not wheel_dir.is_dir():
+                continue
+
+            avail = _extract_wheelhouse_packages(wheel_dir)
+            if not avail:
+                continue
+
+            for m_req in re.finditer(r"(?:-r|--requirement)(?:=|\s+)([^\s;&|]+)", seg):
+                req_dest = m_req.group(1).strip("'\"")
+                req_file = df_dir / Path(req_dest).name
+                if not req_file.is_file():
+                    continue
+                rtxt = bundle.read_text_safe(req_file) or ""
+                missing: list[str] = []
+                first_miss_ln = 1
+                for r_ln, raw_r in enumerate(rtxt.splitlines(), start=1):
+                    line_r = raw_r.split("#", 1)[0].strip()
+                    if not line_r or line_r.startswith("-"):
+                        continue
+                    # Skip conditional environment marker lines (e.g. `; python_version < "3.9"` or `; sys_platform == "win32"`)
+                    if ";" in line_r:
+                        marker = line_r.split(";", 1)[1].lower()
+                        if "win32" in marker or "darwin" in marker or "python_version" in marker:
+                            continue
+                    main_r = line_r.split(";", 1)[0].split("--", 1)[0].strip()
+                    m_pin = re.match(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*==\s*([A-Za-z0-9_.+!-]+)$", main_r)
+                    if not m_pin:
+                        continue
+                    pkg_norm = _norm_pep503(m_pin.group(1))
+                    ver_pin = m_pin.group(2)
+                    vers = avail.get(pkg_norm, set())
+                    if ver_pin not in vers and not any(v.startswith(ver_pin + "+") for v in vers):
+                        if not missing:
+                            first_miss_ln = r_ln
+                        missing.append(f"{m_pin.group(1)}=={ver_pin}")
+                if missing:
+                    findings.append(
+                        GateFinding(
+                            gate="G1_056_delta",
+                            check_id="B-P07",
+                            rule="dependency_lock",
+                            severity="P0",
+                            title=f"离线 pip wheelhouse 缺失已钉版依赖安装包（共 {len(missing)} 项）",
+                            reason=(
+                                f"{rel_df}:{ln} 以 `--no-index --find-links {fl_dest}` 离线安装 `{bundle.rel(req_file)}`，"
+                                f"但本地目录 `{bundle.rel(wheel_dir)}` 中未找到 `{', '.join(missing[:5])}` 对应的 `.whl`/源码包，"
+                                "断网镜像构建将必然报 `No matching distribution found`（B-P07 / B-P15）。"
+                            ),
+                            remediation=f"将缺失版本 `{', '.join(missing[:5])}` 对应的兼容 wheel 补入 `{bundle.rel(wheel_dir)}`。",
+                            evidence=[f"{rel_df}:{ln}", f"{bundle.rel(req_file)}:{first_miss_ln}"],
+                            track="static_056",
+                        )
+                    )
+    return findings
+
+
+def _check_contaminated_lineage_adoption(bundle: TaskBundle) -> list[GateFinding]:
+    """Universal 0.5.6-current.2 `QA18` (`lineage.current_adoption_of_hidden_feedback_selected_method`) check:
+    If `expert_evidence/run_summary.json` (or `best_method/` docs) discloses that historical agent/best-method
+    runs used a pre-split dataset overlapping with current Hidden evaluation data, yet `validation.best_method_rerun_passed`
+    remains `true` (or `best_method` is still claimed as compliant adopted evidence rather than `historical_invalid`),
+    flag `static_056` `P0` (`QA18 / private_boundary`)."""
+    findings: list[GateFinding] = []
+    rs_path = bundle.source_root / "expert_evidence" / "run_summary.json"
+    rs_txt = bundle.read_text_safe(rs_path)
+    if not rs_txt:
+        return findings
+    try:
+        rs_obj = json.loads(rs_txt)
+    except Exception:
+        return findings
+    if not isinstance(rs_obj, dict):
+        return findings
+
+    val_sec = rs_obj.get("validation")
+    if not isinstance(val_sec, dict) or val_sec.get("best_method_rerun_passed") is not True:
+        return findings
+
+    # Inspect ONLY the structured `agent_execution[*].task_binding.dev_dataset` & `task_version_comparison.dimensions.dev`
+    # fields (never unrelated repair changelog notes!) to see if the dev dataset used for method selection overlapped Hidden
+    dev_Texts: list[str] = []
+    for ae in rs_obj.get("agent_execution") or []:
+        if isinstance(ae, dict) and isinstance(ae.get("task_binding"), dict):
+            dd = ae["task_binding"].get("dev_dataset")
+            if isinstance(dd, str):
+                dev_Texts.append(dd)
+    tvc = rs_obj.get("task_version_comparison")
+    if isinstance(tvc, dict) and isinstance(tvc.get("dimensions"), dict):
+        dev_dim = tvc["dimensions"].get("dev")
+        if isinstance(dev_dim, (dict, str)):
+            dev_Texts.append(json.dumps(dev_dim, ensure_ascii=False))
+
+    joined_dev = "\n".join(dev_Texts)
+    has_split_contamination = False
+    for line in joined_dev.splitlines():
+        if re.search(r"无[^\n，。；]{0,8}(?:重叠|泄露|泄漏|污染)|不[^\n，。；]{0,8}(?:包含|重叠)", line):
+            continue
+        if re.search(
+            r"(?:包含|涵盖|∪|overlap|contains?|shared\s+with)[^\n\"。；]{0,36}(?:Hidden|私有评测)"
+            r"|(?:已作废|invalid)[^\n\"。；]{0,36}(?:对称|两轨同用)"
+            r"|(?:对称|两轨同用)[^\n\"。；]{0,36}(?:已作废|invalid|泄露|泄漏)",
+            line,
+            flags=re.IGNORECASE,
+        ):
+            has_split_contamination = True
+            break
+
+    if has_split_contamination:
+        rel_rs = bundle.rel(rs_path)
+        ev = [f"{rel_rs}:1"]
+        bm_readme = bundle.source_root / "expert_evidence" / "best_method" / "README.md"
+        if bm_readme.is_file():
+            ev.append(f"{bundle.rel(bm_readme)}:1")
+        findings.append(
+            GateFinding(
+                gate="G1_056_delta",
+                check_id="QA18",
+                rule="private_boundary",
+                severity="P0",
+                title=(
+                    "expert_evidence 仍将受旧集/Hidden 重叠污染的候选方法列为当前有效采用依据 "
+                    "(0.5.6-current.2 `lineage.current_adoption_of_hidden_feedback_selected_method`)"
+                ),
+                reason=(
+                    f"{rel_rs} 披露历史运行使用的开发集与现行 Hidden 存在重叠/拆分前同源污染，"
+                    "但 `validation.best_method_rerun_passed` 仍为 `true`（未撤销其作为本次最佳方法/能力验证的合规采用依据）；"
+                    "按 `0.5.6-current.2` QA18，两侧对称污染或事后干净重训均不能证明方法选择来源未受私有反馈影响。"
+                ),
+                remediation=(
+                    "撤销受污染历史轮次及其同源 rerun 作为本次最佳方法/validation 合规采用依据，统一标为 `historical_invalid`"
+                    "（保留原始轨迹与分数不删改），将当前正式采用显式绑定至独立未受污染的 Oracle / 正式 B-R 证据。"
+                ),
+                evidence=ev,
+                track="static_056",
+            )
+        )
     return findings
 
 
@@ -683,12 +1066,14 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                     )
                 )
 
-    # 4. Python requirements vs constraints conflict, unpinned specs, Git LFS pointers, placeholder hidden assets
+    # 4. Actual GPU declaration alignment, contaminated lineage adoption, pip conflicts/unpinned, Git LFS pointers, placeholder hidden assets
+    findings.extend(_check_actual_gpu_declaration_alignment(bundle))
+    findings.extend(_check_contaminated_lineage_adoption(bundle))
     findings.extend(_check_pip_req_constraint_conflicts(bundle))
     findings.extend(_check_git_lfs_pointers(bundle))
     findings.extend(_check_placeholder_hidden_assets(bundle))
 
-    # 5. Dockerfile official sources (B-C03 / B-C04), dependency lock completeness, offline APT integrity, security hygiene
+    # 5. Dockerfile official sources (B-C03 / B-C04), dependency lock completeness, offline APT/wheelhouse integrity, security hygiene
     for df in bundle.files:
         if df.name != "Dockerfile" and not df.name.endswith(".Dockerfile"):
             continue
@@ -697,8 +1082,9 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
             continue
         rel_df = bundle.rel(df)
 
-        # Universal 0.5.6 dependency lock completeness (apt + transitive pip)
+        # Universal 0.5.6 dependency lock completeness (apt + transitive pip + offline wheelhouse)
         findings.extend(_check_dockerfile_dependency_lock_completeness(bundle, df, txt))
+        findings.extend(_check_offline_wheelhouse_completeness(bundle, df, txt))
 
         # B-P02 & ICM (rollout_rev689 track): Disabling APT/TLS signature verification
         insecure_hits = [

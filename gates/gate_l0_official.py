@@ -12,6 +12,7 @@ Changes in v4.3:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -51,15 +52,17 @@ def run_l0_official(input_path: Path, work_dir: Path) -> tuple[list[GateFinding]
     prepared_source_root: Path | None = None
 
     # 1. Run official audit_current.py --prepare-only
+    no_bytecode_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     audit_cmd = [
         sys.executable,
+        "-B",
         str(UQA_SCRIPTS / "audit_current.py"),
         str(input_path.resolve()),
         "--out-dir",
         str(uqa_out),
         "--prepare-only",
     ]
-    proc = subprocess.run(audit_cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(audit_cmd, capture_output=True, text=True, check=False, env=no_bytecode_env)
     obs_path = uqa_out / "inspection" / "observations.json"
     if proc.returncode == 0 and obs_path.is_file():
         obs = json.loads(obs_path.read_text(encoding="utf-8"))
@@ -135,10 +138,11 @@ out = {
 print(json.dumps(out, ensure_ascii=False, default=str))
 """
         inv_proc = subprocess.run(
-            [sys.executable, "-c", inv_code, str(UQA_SCRIPTS), str(prepared_source_root)],
+            [sys.executable, "-B", "-c", inv_code, str(UQA_SCRIPTS), str(prepared_source_root)],
             capture_output=True,
             text=True,
             check=False,
+            env=no_bytecode_env,
         )
         if inv_proc.returncode == 0 and inv_proc.stdout.strip():
             try:
@@ -169,12 +173,13 @@ print(json.dumps(out, ensure_ascii=False, default=str))
     if PRECHECK_SCRIPT.is_file():
         pre_cmd = [
             sys.executable,
+            "-B",
             str(PRECHECK_SCRIPT),
             str((prepared_source_root or input_path).resolve()),
             "--out",
             str(pre_out),
         ]
-        subprocess.run(pre_cmd, capture_output=True, text=True, check=False)
+        subprocess.run(pre_cmd, capture_output=True, text=True, check=False, env=no_bytecode_env)
         pre_json = pre_out / "report.json"
         if pre_json.is_file():
             try:

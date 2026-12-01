@@ -1,6 +1,9 @@
-# adversarial-engineering-qa (`v4.3.1` · 双轨反过拟合版)
+# adversarial-engineering-qa (`v4.5.0` · 强制底稿验卷版)
 
-面向未提交 AutoResearch / Harbor 论文评测题包的**交付前深度质检与多包编排 Skill**。以官方原装质检脚本为 `L0` 底座，外置五大通用确定性硬闸门（`L1`，严格拆分 `0.5.6-current.1` 静态验收与《返修指引 rev 689》/《ICM 兼容性说明》内场终检双轨），并内嵌映射官方工程六组 + 合同六组的 **L2 四模块闭环对抗精审协议**、单包自愈收敛 Loop 与多题包分域并行 Workflows。
+面向未提交 AutoResearch / Harbor 论文评测题包的**交付前深度质检、强制底稿验卷与本地预检报告包 Skill**。以官方原装质检脚本为 `L0` 底座，外置五大通用确定性硬闸门（`L1`，严格拆分 `0.5.6-current.2` 静态验收与《返修指引 rev 727》/ 原生 Harbor `TaskConfig` /《ICM 兼容性说明》内场终检双轨），并内嵌映射官方工程六组 + 合同六组的 **L2 四模块闭环对抗精审协议**、**`local_preqa_pack.py` 出卷 → 填卷 → 程序验卷 → 哈希绑定凭条闭环**、单包自愈收敛 Loop 与多题包分域并行 Workflows。
+
+> [!IMPORTANT]
+> **v4.5 核心变化**：严禁模型仅凭自由文本“没问题”放行题包。必须经 `local_preqa_pack.py prepare` 生成空白考卷 → 模型逐项填满 `preqa_worksheet.json`（6 工程组 + 6 合同组 + 4 项 `0.5.6-current.2` 增量 + 6 项 `rev 727` 终检 + 41 核心项，每项必须给出精确到 `path:start-end` 的真实证据）→ `finalize` 由可信程序验卷并编译与官方严格区分命名的 `<task>_local_preqa_<ver>_<ts>.zip`；只有 `upload_ready == true` 的哈希绑定凭条才能解锁姊妹仓库 `autoresearch-loop` 的真实上传。
 
 > - 旧版 `v2.x ~ v3.3` 已归档至 `legacy/v3-archive` 分支。
 > - 已提交题包的飞书盯盘告警与四步最小面返修由姊妹仓库 [`autoresearch-loop`](https://github.com/baimocn/autoresearch-loop) 负责，并在其验证阶段自动联动调用本仓库硬闸门。
@@ -12,7 +15,7 @@
 ### 1. 双轨分离与严重度一致三档裁决
 为避免内场构建建议污染静态 `0.5.6` 裁决、或低风险卫生项越级造成误阻断，所有闸门与 L2 审计均严格分轨输出 **`PASS | WARN | FAIL`**（`P0 → FAIL`、仅 `P1 → WARN`、仅 `P2` / 0 项 → `PASS`）：
 
-- **轨道一 · `static_056`**：严格对齐官方 `0.5.6-current.1` L0 + 3 项项目必需（`G01 / G03 / B-C03·B-C04`）；
+- **轨道一 · `static_056`**：严格对齐官方 `0.5.6-current.2` L0 + 3 项项目必需（`G01 / G03 / B-C03·B-C04`）；
 - **轨道二 · `rollout_rev689`**：独立承接内场构建与 Linux 5.4 沙箱兼容预警（`CUDA != 12.2`、`gpus=0` 显式写死 CPU/内存、题面残留 `3σ`、多键 `reward.json`、Landlock `ENOSYS`、`B-P02`、BuildKit secret、Compose 等）。
 
 ### 2. 三层检测体系（零题型硬编码）
@@ -47,9 +50,10 @@
 
 ## 目录结构
 
-- `SKILL.md` — Skill 主控协议（v4.3 双轨架构、单包自检收敛 Loop、多包并行编排入口）
+- `SKILL.md` — Skill 主控协议（v4.5 强制底稿验卷闭环、双轨架构、单包自检收敛 Loop、多包并行编排入口）
 - `vendor/official/` — 零篡改内嵌官方三件套底座（`unified_qa_v0.5.0`、`package_precheck_v1.2.1`、`supplement_audit_v1.0.1`）
 - `gates/` — L0 官方对接 + G1–G5 五大通用确定性硬闸门与统一入口 `run_all_gates.py`
+- `scripts/` — **`local_preqa_pack.py`**：出卷（`prepare`，含返修波及半径对账单）/ 程序验卷并编译 zip（`finalize`）/ 哈希凭条核验（`verify-receipt`）
 - `workflows/` — Antigravity 原生 `multi_pkg_qa_workflow.py`（支持 `split_l2_modules=True` 四模块并审）、跨宿主 CLI 状态机 `qa_loopctl.py` 与 ZCode `multi_pkg_qa.dwf.ts`
 - `references/` — L2 四模块对抗审查协议 `adversarial-prompts.md`、双轨红线手册 `policy-056-and-rev689.md` 与实战踩坑字典 `field-pitfalls-catalog.md`
 - `tests/` — 合成未知领域与历史缺陷回归验证套件 `test_gates_regression.py`
@@ -59,17 +63,32 @@
 ## 快速开始
 
 ```bash
-# 1. 单题包 L0+L1 双轨硬闸门自检（保留解包目录供 L2 精审）
+# 1. 【v4.5 强制闭环 · 出卷】生成空白考卷 + L1 双轨观察 + 返修波及半径对账单（返修包必须传 --prev-bundle）
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/local_preqa_pack.py prepare /path/to/candidate.zip \
+  --prev-bundle /path/to/prev_submitted.zip --out-dir /tmp/preqa_work
+
+# 2. 【v4.5 强制闭环 · 填卷】模型完整阅读 preqa_worksheet.json 中 key_files_coverage 列出的全部核心文件，
+#    逐项填写具体核验事实与 path:start-end 证据（禁止泛化“通过”、禁止漏项）
+
+# 3. 【v4.5 强制闭环 · 验卷】可信程序验卷并编译 <task>_local_preqa_<ver>_<ts>.zip（upload_ready=true 才可上传）
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/local_preqa_pack.py finalize /path/to/candidate.zip \
+  --worksheet /tmp/preqa_work/preqa_worksheet.json --out-dir ./reports/_local_preqa
+
+# 4. 凭条核验（publish_submission.py / verify_minimal_fix.py 会自动调用）
+python3 -B scripts/local_preqa_pack.py verify-receipt /path/to/candidate.zip \
+  --preqa-zip ./reports/_local_preqa/<task>_local_preqa_<ver>_<ts>.zip
+
+# 5. 单题包 L0+L1 双轨硬闸门自检（保留解包目录供 L2 精审）
 python3 gates/run_all_gates.py /path/to/task.zip --out-dir /tmp/qa_out --keep-prepared
 
-# 2. 单题包多轮修复收敛状态机
+# 6. 单题包多轮修复收敛状态机
 python3 workflows/qa_loopctl.py loop-init /path/to/task.zip --state-dir /tmp/qa_loop
 python3 workflows/qa_loopctl.py loop-step --state-dir /tmp/qa_loop --keep-prepared
 
-# 3. 多题包并发批处理质检看板
+# 7. 多题包并发批处理质检看板
 python3 workflows/qa_loopctl.py batch /path/to/*.zip --out-dir /tmp/qa_batch --jobs 4
 
-# 4. 运行回归与未知领域泛化单测
+# 8. 运行回归与未知领域泛化单测
 python3 tests/test_gates_regression.py -v
 ```
 
@@ -92,6 +111,8 @@ run_workflow(
 
 ## 版本演进
 
+- **`v4.5.0`**：新增 **强制底稿验卷闭环** `scripts/local_preqa_pack.py`——`prepare` 生成空白考卷（6 工程组 + 6 合同组 + 4 项 `0.5.6-current.2` 增量 + 6 项 `rev 727` 终检 + 41 核心项 + `key_files_coverage` 全文阅读登记 + 返修波及半径对账单 `blast_radius_ledger`）；`finalize` 由可信程序验卷（行号区间越界拦截、泛化摘要拦截、全文阅读区间覆盖校验、波及项零未决、L1 确定性 `P0` 不可被模型 `pass` 抹除），并编译与官方严格区分命名的 `<task>_local_preqa_<ver>_<ts>.zip`（`is_official_platform_report: false`）与哈希绑定 `local_preqa_gate_receipt.json`；`verify-receipt` 供 `autoresearch-loop` 上传前核验整包树 SHA-256 绑定。彻底杜绝模型仅凭自由文本“没问题”放行题包与隧道视野式返修。
+- **`v4.4.0`**：全面对齐官方 `0.5.6-current.2`、《返修指引 rev 727》实测沙箱矩阵与多份真实终检返修报告——新增 `gpu_types` 与正式 B/R `result.json` 实际 GPU 对齐检查（消除旧 `rev 689` 建议删 `gpu_types` 的反向冲突）、训练循环边界 `eval()`/RNG 消耗顺序同协议检查、离线 `--find-links` wheelhouse 缺包检查、原生 Harbor `[task].name` `<org>/<name>` 校验、H20 沙箱禁新挂 `/proc` (`bwrap --proc` / `mount -t proc`) 与两步 `unshare` 检查、共享内核 `RLIMIT_NPROC + 通用 UID + BLAS 线程` `EAGAIN (errno=11)` 分级检测，并修复 `qa_loopctl` 行号偏移误判回归。
 - **`v4.3.1`**：二次全量 39/39 校准——将已验证 `TP=8/FP=0` 的 `G3 PIPE` 升为 `static_056 P0`；Landlock 检测支持大小写不敏感符号常量并暴露含降级字段的 `rollout P1`；强化 L2 JSON 引号闭合规范。
 - **`v4.3`**：第一性原理双轨重构（`static_056` / `rollout_rev689` 与三档严重度映射）、修复 `L0` 实态透传、补全 `G1–G3` 通用不变量（词法作用域嵌套 `def`、PIPE 并发排空识别、`mkdtemp(0700)` 降权穿越、`QA15` 磁盘合同、传递依赖与资产占位检测）、L2 四模块闭环与强制 `grep` 反幻觉纪律。
 - **`v4.2`**：全面语义对齐官方平台文档，校准 `B-C01..B-C04` 编号与 11 项 `P0/P1` 语义分级。

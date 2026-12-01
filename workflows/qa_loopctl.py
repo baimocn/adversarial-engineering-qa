@@ -10,6 +10,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 import json
@@ -76,8 +77,11 @@ def cmd_batch(args: argparse.Namespace) -> int:
 
 
 def _finding_sig(f: dict[str, Any]) -> str:
-    ev0 = (f.get("evidence") or [""])[0]
-    return f"{f.get('gate')}|{f.get('check_id')}|{f.get('rule')}|{f.get('title')}|{ev0}"
+    """Line-number-invariant finding signature so deleting/inserting lines above an existing warning
+    never creates a false-positive regression; multiset Counter tracks genuine duplicate additions."""
+    ev0 = str((f.get("evidence") or [""])[0])
+    ev_file = ev0.split(":", 1)[0]
+    return f"{f.get('gate')}|{f.get('check_id')}|{f.get('rule')}|{f.get('title')}|{ev_file}"
 
 
 def cmd_loop_init(args: argparse.Namespace) -> int:
@@ -106,17 +110,23 @@ def cmd_loop_step(args: argparse.Namespace) -> int:
     round_dir = state_file.parent / f"round_{round_num:02d}"
 
     rep = audit_single_bundle(target, round_dir, keep_prepared=args.keep_prepared)
-    curr_sigs = {_finding_sig(f): f for f in rep["findings"]}
+    curr_list = rep["findings"]
+    curr_counts = Counter(_finding_sig(f) for f in curr_list)
+    curr_by_sig: dict[str, dict[str, Any]] = {}
+    for f in curr_list:
+        curr_by_sig.setdefault(_finding_sig(f), f)
 
-    prev_sigs: set[str] = set()
+    prev_counts: Counter[str] = Counter()
     if state["rounds"]:
         prev_rep_path = Path(state["rounds"][-1]["report_json"])
         if prev_rep_path.is_file():
             prev_rep = json.loads(prev_rep_path.read_text(encoding="utf-8"))
-            prev_sigs = {_finding_sig(f) for f in prev_rep.get("findings", [])}
+            prev_counts = Counter(_finding_sig(f) for f in prev_rep.get("findings", []))
 
-    new_regressions = [curr_sigs[s] for s in sorted(set(curr_sigs) - prev_sigs)] if state["rounds"] else []
-    resolved = sorted(prev_sigs - set(curr_sigs)) if state["rounds"] else []
+    added_counts = curr_counts - prev_counts if state["rounds"] else Counter()
+    resolved_counts = prev_counts - curr_counts if state["rounds"] else Counter()
+    new_regressions = [curr_by_sig[s] for s in sorted(added_counts)]
+    resolved = sorted(resolved_counts.elements())
     converged = rep["severity_counts"]["P0"] == 0 and (not args.strict_p1 or rep["severity_counts"]["P1"] == 0) and len(new_regressions) == 0
 
     round_entry = {
