@@ -550,7 +550,7 @@ def apply_ll():
 
             self.assertTrue(any("current.actual_gpu_declaration_conflict" in f.title and f.severity == "P0" for f in f1_bad))
             self.assertTrue(any("离线 pip wheelhouse 缺失" in f.title and f.severity == "P0" for f in f1_bad))
-            self.assertTrue(any("current.calibration_boundary_eval_order" in f.title and f.severity == "P0" for f in f5_bad))
+            self.assertTrue(any("训练循环疑似将边界评测推迟" in f.title and f.severity == "P1" for f in f5_bad))
             self.assertTrue(any("缺失原生 Harbor 必填的 name 字段" in f.title and f.severity == "P0" for f in f4_bad))
             self.assertTrue(any("bubblewrap (bwrap) 挂载了新 /proc" in f.title and f.severity == "P0" for f in f4_bad))
             self.assertTrue(any("RLIMIT_NPROC=1" in f.title and f.severity == "P0" for f in f4_bad))
@@ -599,6 +599,100 @@ def apply_ll():
                 *run_gate_replica_sync(b_ok),
             ]
             self.assertEqual(all_ok, [], msg=[f.to_dict() for f in all_ok])
+
+    def test_v46_universal_invariants_vs_heuristic_downgrades(self) -> None:
+        """v4.6.0: Verify universal deterministic invariants (official fingerprint/agent_execution, .pyc,
+        0444 .dockerignore, comparison_summary GPU, rev 819 cpus/memory_mb) vs downgraded P1 heuristics."""
+        import stat as _stat
+        import zipfile as _zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "bundle"
+            ht = _make_minimal_bundle(root)
+            (root / "expert_evidence").mkdir(parents=True, exist_ok=True)
+            (root / "optimization_evidence").mkdir(parents=True, exist_ok=True)
+
+            # 1. comparison_summary.json string hardware + gpu_types=["H20","L20"] + cpus/memory_mb on gpus=1
+            (ht / "task.toml").write_text(
+                '[task]\nname = "autoresearch/synth2001"\n'
+                '[environment]\ngpus = 1\ncpus = 16\nmemory_mb = 65536\ngpu_types = ["H20", "L20"]\nstorage_mb = 16384\n'
+                '[agent]\ntimeout_sec = 3600\n'
+                '[verifier]\ntimeout_sec = 600\n',
+                encoding="utf-8",
+            )
+            (root / "optimization_evidence" / "comparison_summary.json").write_text(
+                json.dumps({"hardware": "Formal Baseline & Reference executed on NVIDIA GeForce RTX 4090"}),
+                encoding="utf-8",
+            )
+            # instruction.md mentions RTX 4080 SUPER -> must be downgraded P1 (NOT P0!)
+            (ht / "instruction.md").write_text(
+                "# Task\nGPU environment: H20 / RTX 4090 / RTX 4080 SUPER.\n",
+                encoding="utf-8",
+            )
+            # solve.sh defaults DEVICE=cpu on gpus=1 -> heuristic P1 (NOT P0!)
+            (ht / "solution" / "solve.sh").write_text(
+                '#!/usr/bin/env bash\nDEVICE="${DEVICE:-cpu}"\npython3 train.py --device "${DEVICE}"\n',
+                encoding="utf-8",
+            )
+            (ht / "solution" / "train.py").write_text(
+                "import argparse\np = argparse.ArgumentParser()\np.add_argument('--device')\np.parse_args()\n",
+                encoding="utf-8",
+            )
+            # Verifier splits privilege-drop spawn user vs chown user -> heuristic P1
+            (ht / "tests" / "grader.py").write_text(
+                'import os, pwd, subprocess\n'
+                'def _user_kw():\n    return {"user": "candidate999"}\n'
+                'def _chown_dir(d):\n    uid = pwd.getpwnam("nobody").pw_uid\n    os.chown(d, uid, 65534)\n'
+                'def run():\n    subprocess.Popen(["echo"], **_user_kw())\n',
+                encoding="utf-8",
+            )
+            # Pollute harbor_task with a stray .pyc + stale agent_execution[0].task_binding in run_summary.json
+            (ht / "tests" / "__pycache__").mkdir(parents=True, exist_ok=True)
+            (ht / "tests" / "__pycache__" / "grader.cpython-312.pyc").write_bytes(b"\x00\x01\x02")
+            (root / "expert_evidence" / "trajectory_codex.json").write_text("[]\n", encoding="utf-8")
+            (root / "expert_evidence" / "run_summary.json").write_text(
+                json.dumps(
+                    {
+                        "task_binding": {"hash_profile": "harbor-task-inputs-v1", "task_content_sha256": "0" * 64},
+                        "agent_execution": [
+                            {"task_binding": {"hash_profile": "harbor-task-inputs-v1", "task_content_sha256": "1" * 64}}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Add a 0444 .dockerignore and pack into a zip so zip mode inspection is exercised
+            di = ht / "environment" / ".dockerignore"
+            di.write_text("__pycache__\n", encoding="utf-8")
+            zpath = Path(td) / "synth.zip"
+            with _zipfile.ZipFile(zpath, "w") as zf:
+                for fp in sorted(p for p in root.rglob("*") if p.is_file()):
+                    rel = fp.relative_to(root).as_posix()
+                    zi = _zipfile.ZipInfo(rel)
+                    mode = 0o444 if fp.name == ".dockerignore" else 0o644
+                    zi.external_attr = (_stat.S_IFREG | mode) << 16
+                    zf.writestr(zi, fp.read_bytes())
+
+            b = load_bundle(zpath)
+            try:
+                f1 = run_gate_056_delta(b)
+                f3 = run_gate_fault_attribution(b)
+                f4 = run_gate_rollout_rev689(b)
+                f5 = run_gate_replica_sync(b)
+            finally:
+                b.cleanup()
+
+            # Universal deterministic invariants MUST be P0:
+            self.assertTrue(any("字节码缓存文件" in f.title and f.severity == "P0" for f in f1), f1)
+            self.assertTrue(any("task_hash_mismatch" in f.title and f.severity == "P0" for f in f1), f1)
+            self.assertTrue(any("actual_gpu_declaration_conflict" in f.title and f.severity == "P0" for f in f1), f1)
+            self.assertTrue(any(".dockerignore 文件权限异常" in f.title and f.severity == "P0" for f in f4), f4)
+
+            # Rev 819 & cross-task heuristics MUST be P1 (never P0!):
+            self.assertTrue(any("显式指定了 CPU/内存规格" in f.title and f.severity == "P1" for f in f4), f4)
+            self.assertTrue(any("疑似默认指定 CPU 执行" in f.title and f.severity == "P1" for f in f5), f5)
+            self.assertTrue(any("提及的 GPU 卡型" in f.title and f.severity == "P1" for f in f5), f5)
+            self.assertTrue(any("chown 目标用户" in f.title and f.severity == "P1" for f in f3), f3)
 
 
 if __name__ == "__main__":

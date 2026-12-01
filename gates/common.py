@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -47,6 +48,7 @@ class TaskBundle:
     task_toml_path: Path | None
     task_config: dict[str, Any]
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
+    file_modes: dict[str, int] = field(default_factory=dict)
 
     def rel(self, path: Path) -> str:
         return path.resolve().relative_to(self.source_root.resolve()).as_posix()
@@ -130,6 +132,12 @@ def safe_extract_zip(zip_path: Path, dest: Path) -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as src, target.open("wb") as dst:
                 shutil.copyfileobj(src, dst, 1024 * 1024)
+            perm = (info.external_attr >> 16) & 0o777
+            if perm:
+                try:
+                    os.chmod(target, perm)
+                except OSError:
+                    pass
 
 
 def safe_extract_tar(tar_path: Path, dest: Path) -> None:
@@ -220,12 +228,39 @@ def load_bundle(input_path: Path, prepared_source_root: Path | None = None) -> T
 
     files: list[Path] = []
     rel_files: list[str] = []
+    file_modes: dict[str, int] = {}
+    zip_modes_raw: dict[str, int] = {}
+    if zipfile.is_zipfile(input_path):
+        try:
+            with zipfile.ZipFile(input_path) as zf:
+                raw_entries = [i for i in zf.infolist() if not i.is_dir() and not i.filename.startswith("__MACOSX/")]
+                top_dirs = {Path(i.filename).parts[0] for i in raw_entries if len(Path(i.filename).parts) > 1}
+                strip_top = (
+                    len(top_dirs) == 1
+                    and next(iter(top_dirs)) != "workspace"
+                )
+                for i in raw_entries:
+                    perm = (i.external_attr >> 16) & 0o777
+                    if perm:
+                        parts = Path(i.filename).parts
+                        norm_rel = Path(*parts[1:]).as_posix() if (strip_top and len(parts) > 1) else Path(*parts).as_posix()
+                        zip_modes_raw[norm_rel] = perm
+        except Exception:
+            pass
+
     for p in sorted(source_root.rglob("*")):
         if p.is_symlink() or not p.is_file():
             continue
         rel = p.relative_to(source_root).as_posix()
         files.append(p)
         rel_files.append(rel)
+        if rel in zip_modes_raw:
+            file_modes[rel] = zip_modes_raw[rel]
+        else:
+            try:
+                file_modes[rel] = p.stat().st_mode & 0o777
+            except OSError:
+                pass
 
     toml_path = task_root / "task.toml" if (task_root / "task.toml").is_file() else None
     cfg = parse_toml_safe(toml_path)
@@ -239,6 +274,7 @@ def load_bundle(input_path: Path, prepared_source_root: Path | None = None) -> T
         task_toml_path=toml_path,
         task_config=cfg,
         temp_dir=temp_obj,
+        file_modes=file_modes,
     )
 
 

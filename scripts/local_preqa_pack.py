@@ -73,7 +73,7 @@ import engineering_review as official_eng  # type: ignore  # noqa: E402
 import task_fingerprint as official_tf  # type: ignore  # noqa: E402
 
 REPORT_KIND = "LOCAL_ADVERSARIAL_PREQA"
-ENGINE_VERSION = "local-preqa-v4.5.2"
+ENGINE_VERSION = "local-preqa-v4.6.0"
 
 CORE_SECTIONS = ("core", "format", "current_standard")
 
@@ -195,6 +195,20 @@ def _safe_extract_or_dir(source: Path) -> tuple[Path, tempfile.TemporaryDirector
             root = Path(tmp.name) / "bundle"
             root.mkdir(parents=True, exist_ok=False)
             official_fmt.unpack(source, root)
+            # Preserve exact zip POSIX permissions (e.g. 0444 .dockerignore / 0755 .sh) for L1 gate checks
+            try:
+                import os as _os
+
+                with zipfile.ZipFile(source) as zf:
+                    for info in zf.infolist():
+                        if not info.is_dir():
+                            perm = (info.external_attr >> 16) & 0o777
+                            if perm:
+                                fp = root / info.filename
+                                if fp.is_file():
+                                    _os.chmod(fp, perm)
+            except Exception:
+                pass
         except BaseException:
             tmp.cleanup()
             raise
@@ -288,7 +302,13 @@ def _is_key_review_file(rel: str, size: int) -> bool:
     suf = p.suffix.lower()
     if suf in {".whl", ".deb", ".gz", ".tgz", ".tar", ".xz", ".bz2", ".zip", ".pt", ".pth", ".ckpt", ".npy", ".npz", ".onnx", ".png", ".jpg", ".pdf", ".pyc", ".so"}:
         return False
-    if any(seg in {"__pycache__", "wheelhouse", "wheels", "debs", "packages", "06_copies", "remote_forensics_20261025", "vendor", "third_party", "site-packages"} for seg in p.parts):
+    _ARCHIVE_AFFIXES = ("_retired", "_superseded", "_archived", "_deprecated", "_historical", "_raw", "_bak", "_old")
+    if any(
+        seg in {"__pycache__", "wheelhouse", "wheels", "debs", "packages", "vendor", "third_party", "site-packages"}
+        or seg.startswith(_ARCHIVE_AFFIXES)
+        or seg.endswith(_ARCHIVE_AFFIXES)
+        for seg in p.parts[:-1]
+    ) or p.stem.lower().endswith(_ARCHIVE_AFFIXES):
         return False
     if rel.startswith("workspace/harbor_task/"):
         # Keep top-level harbor_task, tests/*.{py,sh,md,json}, solution/**, public_eval/**, starter/** (up to depth 5)
@@ -315,12 +335,13 @@ def _is_active_blast_scan_target(rel: str, size: int) -> bool:
     p = PurePosixPath(rel)
     if p.name.startswith("trajectory") or p.name in {"train.log", "run.log", "result.json", "artifact.json"}:
         return False
+    _ARCHIVE_AFFIXES = ("_retired", "_superseded", "_archived", "_deprecated", "_historical", "_raw", "_bak", "_old")
     if any(
-        seg in {"__pycache__", "wheelhouse", "wheels", "debs", "_superseded", "nop_trial", "nop_trial_v1_superseded", "original_results", "public_crosscheck"}
-        or seg.endswith("_superseded")
-        or seg.startswith(("hidden_2026", "run15k_raw", "rerun_2026"))
-        for seg in p.parts
-    ):
+        seg in {"__pycache__", "wheelhouse", "wheels", "debs", "nop_trial", "original_results", "public_crosscheck"}
+        or seg.startswith(_ARCHIVE_AFFIXES)
+        or seg.endswith(_ARCHIVE_AFFIXES)
+        for seg in p.parts[:-1]
+    ) or p.stem.lower().endswith(_ARCHIVE_AFFIXES):
         return False
     if re.match(r"^v\d+(?:\.\d+)*(?:修订说明|验收)", p.name):
         return False
@@ -1136,13 +1157,28 @@ def finalize_preqa(
         for item in br_items:
             disp = item.get("disposition", "unreviewed")
             reason = str(item.get("reason", "")).strip()
-            if disp not in {"synced", "historical_frozen", "intentional_active"} or len(reason) < 8:
+            if disp not in {"synced", "historical_frozen", "intentional_active", "confirmed_defect"} or len(reason) < 8:
                 unreviewed_br += 1
                 inspection_issues.append(
                     {
                         "section": "blast_radius_ledger",
                         "check_id": item.get("id", "BR"),
                         "reason": f"返修波及项 `{item.get('hit_ref')}`（残留旧字面量 `{item.get('token')}`）未完成有效处置与理由说明",
+                    }
+                )
+            elif disp == "confirmed_defect":
+                hit_ref = str(item.get("hit_ref") or "workspace/harbor_task/task.toml:1")
+                all_findings.append(
+                    {
+                        "track": "static_056",
+                        "check_id": "QA11",
+                        "rule": "task_contract",
+                        "blocking": True,
+                        "severity": "P0",
+                        "responsibility": "author",
+                        "reason": f"[波及对账确认漏改 ({item.get('id', 'BR')})] `{hit_ref}` 残留旧字面量 `{item.get('token')}`：{reason}",
+                        "remediation": f"同步修复 `{hit_ref}` 中的漏改残留项并重跑预检验卷。",
+                        "evidence": [hit_ref],
                     }
                 )
 

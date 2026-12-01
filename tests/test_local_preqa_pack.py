@@ -388,6 +388,28 @@ class TestPreqaValidator(unittest.TestCase):
         self.assertTrue(lpp._resolve_finding_blocking({**f, "severity": "P0"}, "advisory"))
         self.assertFalse(lpp._resolve_finding_blocking({**f, "severity": "P1"}, "advisory"))
 
+    def test_confirmed_defect_in_blast_radius_completes_inspection_and_blocks_upload(self):
+        """v4.6.0: Read-only audit marking `confirmed_defect` yields inspection_complete=True & upload_ready=False."""
+        def m(ws):
+            ws["blast_radius_ledger"] = {
+                "prev_provided": True,
+                "items": [
+                    {
+                        "id": "BR-001",
+                        "token": "nobody",
+                        "hit_ref": "workspace/harbor_task/tests/grader.py:1-2",
+                        "snippet": "nobody",
+                        "disposition": "confirmed_defect",
+                        "reason": "只读冷启动审计坐实此处漏改仍使用旧 nobody 用户，导致降权目录 EACCES。",
+                    }
+                ],
+            }
+        res = self._finalize(m, "br_defect")
+        self.assertTrue(res["inspection_complete"], res)
+        self.assertEqual(res["blast_radius_unreviewed_count"], 0)
+        self.assertFalse(res["upload_ready"])
+        self.assertGreaterEqual(res["static_056_blocking_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

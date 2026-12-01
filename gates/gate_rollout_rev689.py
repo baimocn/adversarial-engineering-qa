@@ -238,11 +238,39 @@ def _check_rlimit_nproc_shared_uid_hazard(rel_f: str, scan_txt: str) -> list[Gat
         for h in find_regex_lines(scan_txt, r"\bRLIMIT_NPROC\b|\bulimit\s+-u\b")
         if not h[1].startswith("#") and not h[1].startswith("//")
     ]
+    has_isolated_userns = bool(re.search(r"CLONE_NEWUSER|unshare\s+-[A-Za-z]*U|\bbwrap\b|bubblewrap", scan_txt))
+    used_uids = {int(u) for u in re.findall(r"(?:setresuid|setuid|uid\s*=)\s*\(?\s*(\d+)\b", scan_txt)}
+    uses_nobody_name = bool(re.search(r"getpwnam\s*\(\s*['\"]nobody['\"]|user\s*=\s*['\"]nobody['\"]", scan_txt))
+    uses_common_uid = bool(used_uids & COMMON_SHARED_UIDS) or uses_nobody_name
+    pins_blas_threads = all(
+        re.search(rf"{var}['\"\]]*\s*[:=,]\s*['\"]?\d+\b", scan_txt)
+        for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+    )
+
     if not nproc_hits:
+        # Even without explicit RLIMIT_NPROC in task code, platform host limits + shared generic UID without BLAS caps can hit EAGAIN
+        if "tests/" in rel_f and uses_common_uid and not has_isolated_userns and not pins_blas_threads:
+            uid_hit = find_regex_lines(scan_txt, r"getpwnam\s*\(\s*['\"]nobody['\"]|user\s*=\s*['\"]nobody['\"]|(?:setresuid|setuid|uid\s*=)\s*\(?\s*(?:1000|1001|10000|10001|65534)\b")
+            ln_u = uid_hit[0][0] if uid_hit else 1
+            findings.append(
+                GateFinding(
+                    gate="G4_rollout_rev689",
+                    check_id="H04",
+                    rule="runtime_failure",
+                    severity="P1",
+                    title="评测子进程使用通用共享 UID（如 nobody/1000）且未限制 OMP/OPENBLAS/MKL 线程数（终检并发隐患）",
+                    reason=(
+                        f"{rel_f}:{ln_u} 在无独立 `CLONE_NEWUSER` 时使用通用共享 UID 且未设置 `OMP/OPENBLAS/MKL_NUM_THREADS`；"
+                        "若宿主机对共享 UID 施加 `RLIMIT_NPROC`，128 核默认线程池易跨容器耗尽配额触发 `Errno 11 (EAGAIN)`。"
+                    ),
+                    remediation="建议换用题目专用高位 UID（同步 `tests/Dockerfile` `useradd -u`）并显式限制 `OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS`/`MKL_NUM_THREADS`。",
+                    evidence=[f"{rel_f}:{ln_u}"],
+                    track="rollout_rev689",
+                )
+            )
         return findings
 
     ln0, line0 = nproc_hits[0]
-    has_isolated_userns = bool(re.search(r"CLONE_NEWUSER|unshare\s+-[A-Za-z]*U|\bbwrap\b|bubblewrap", scan_txt))
 
     # Extract numeric soft limit if statically visible
     soft_limit: int | None = None
@@ -451,20 +479,19 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
             if isinstance(sec.get("environment"), dict):
                 sub_dicts.append(sec["environment"])
             for d in sub_dicts:
-                gpus = d.get("gpus")
-                if gpus == 0 and any(k in d for k in ("cpus", "memory_mb", "memory", "cpu")):
+                if any(k in d for k in ("cpus", "memory_mb", "memory", "cpu")):
                     findings.append(
                         GateFinding(
                             gate="G4_rollout_rev689",
                             check_id="QA15",
                             rule="resource_limit",
                             severity="P1",
-                            title="CPU 阶段（gpus=0）在 task.toml 中显式指定了 CPU/内存规格",
+                            title=f"task.toml `{sec_name}` 显式指定了 CPU/内存规格（违反 rev 819 执行 #6 默认池建议）",
                             reason=(
-                                f"{rel_toml} 的 `{sec_name}` 段设置了 `gpus = 0` 且指定了 CPU/内存数值；"
-                                "《返修指引 rev 727》执行 #6 建议纯 CPU 任务不写 CPU 相关配置（平台默认分配 32核 & 64GB）。"
+                                f"{rel_toml} 的 `{sec_name}` 段显式写了 `cpus`/`memory_mb`；"
+                                "《返修指引 rev 819》执行 #6 要求不要写 CPU/内存相关配置，由平台统一默认分配（32核 & 64GB）。"
                             ),
-                            remediation="若无特殊内存上限科学约束，可移除纯 CPU 段的 cpus / memory_mb 字段以适配平台默认池。",
+                            remediation="移除 task.toml 环境段中的 cpus / memory_mb 字段，改用平台默认分配。",
                             evidence=[f"{rel_toml}:1"],
                             track="rollout_rev689",
                         )
@@ -493,7 +520,27 @@ def run_gate_rollout_rev689(bundle: TaskBundle) -> list[GateFinding]:
     # Rule 3 (Build #9 + ICM): Docker Compose -> rollout_rev689 P1
     compose_names = {"docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"}
     for f in bundle.files:
-        if f.name.lower() in compose_names and bundle.rel(f).startswith(bundle.rel_task_root.rstrip("/")):
+        rel_item = bundle.rel(f)
+        if f.name == ".dockerignore" and rel_item.startswith(bundle.rel_task_root.rstrip("/")):
+            mode = bundle.file_modes.get(rel_item)
+            if mode is not None and (mode & 0o600) != 0o600:
+                findings.append(
+                    GateFinding(
+                        gate="G4_rollout_rev689",
+                        check_id="H03",
+                        rule="harbor_format",
+                        severity="P0",
+                        title=f".dockerignore 文件权限异常 (`0o{mode:03o}`)，内场构建准备阶段必败（违反 rev 819 构建 #10）",
+                        reason=(
+                            f"`{rel_item}` 当前权限位为 `0o{mode:03o}`（缺少属主读写权限，如只读 `0444`）；"
+                            "《返修指引 rev 819》构建 #10 明确指出 `.dockerignore` 需保持标准 `0644`，`0444` 等异常权限会在构建准备阶段直接失败。"
+                        ),
+                        remediation=f"将 `{rel_item}` 权限修改为 `0644`（`chmod 0644`）并确保打包时保留标准权限位。",
+                        evidence=[f"{rel_item}:1"],
+                        track="rollout_rev689",
+                    )
+                )
+        if f.name.lower() in compose_names and rel_item.startswith(bundle.rel_task_root.rstrip("/")):
             findings.append(
                 GateFinding(
                     gate="G4_rollout_rev689",

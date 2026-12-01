@@ -1,9 +1,9 @@
 ---
 name: adversarial-engineering-qa
-description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检、强制底稿验卷与区分命名本地预检 zip 报告生成 Skill（v4.5.2）。以官方质检底座与五大外置双轨硬闸门（0.5.6-current.2 静态 + rev 727 动态终检）为基础，强制模型通过 `local_preqa_pack.py` 完成 6 工程组 + 6 合同组 + 41 核心检查项 + 返修波及半径对账单的正向证据填空与程序验卷，输出与官方严格区分命名的 `<task>_local_preqa_<ver>_<ts>.zip` 报告包与上传准入凭条。
+description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检、强制底稿验卷与区分命名本地预检 zip 报告生成 Skill（v4.6.0）。以官方质检底座与五大外置双轨硬闸门（0.5.6-current.2 静态 + rev 819 动态终检，严格区分泛化确定性 P0 与启发式 P1 预警）为基础，强制模型通过 `local_preqa_pack.py` 完成 6 工程组 + 6 合同组 + 41 核心检查项 + 返修波及半径对账单的正向证据填空与程序验卷，输出与官方严格区分命名的 `<task>_local_preqa_<ver>_<ts>.zip` 报告包与上传准入凭条。
 ---
 
-# AutoResearch 交付前深度质检、强制底稿验卷与本地预检报告包（v4.5.2）
+# AutoResearch 交付前深度质检、强制底稿验卷与本地预检报告包（v4.6.0）
 
 本 Skill 专用于**题包提交至平台前的全量攻防自检、强制正向底稿验卷与本地预检 `.zip` 报告生成**（已提交题包的飞书盯盘告警与四步返修重传协同使用 `autoresearch-loop`，并在上传前强制核验本 Skill 产出的 `local_preqa_gate_receipt.json` 哈希绑定凭条）。
 
@@ -50,7 +50,7 @@ description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检�
    - 先阅读 `references/adversarial-prompts.md` 与 `/tmp/preqa_work/preqa_observations.json`；
    - 完整阅读 `key_files_coverage.files` 列出的全部核心代码、配置与说明文档，登记真实 `read_ranges: [[1, lines]]` 并将 `content_read_complete` 置为 `true`；
    - 逐组填满 **6 大工程组**（含 `score_paths` 四分支）、**6 大交付合同组**（含 20 个子项与协议字段）、**4 项 `0.5.6-current.2` 增量点**、**6 项 `rev 727` 动态终检防线**及 **41 项核心检查点（`G/H/QA/T/F/CS`）**——哪怕判定为 `pass`，也必须写出针对本题的具体核验事实与精确到 `path:start-end` 的真实证据引用；
-   - 对 `blast_radius_ledger.items` 中的每一处旧字面量残留命中逐行核实：若属漏改先回去修代码并重跑 `prepare`；若属历史原件留档或合理保留，填写 `historical_frozen` / `intentional_active` 与具体依据。
+   - 对 `blast_radius_ledger.items` 中的每一处旧字面量残留命中逐行核实：若在修改模式下属漏改，先回去修代码并重跑 `prepare`；若在只读冷启动审计模式下坐实漏改，填 `confirmed_defect`（保持 `inspection_complete: true` 并自动阻断 `upload_ready`）；若属历史原件留档或合理保留，填 `historical_frozen` / `intentional_active` 与具体依据。
 
 3. **Step 3 · 可信程序验卷并编译 `<task>_local_preqa_<ver>_<ts>.zip` 报告包（`finalize`）**：
    ```bash

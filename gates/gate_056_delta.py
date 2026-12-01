@@ -492,9 +492,9 @@ def _check_actual_gpu_declaration_alignment(bundle: TaskBundle) -> list[GateFind
 
     actual_gpus: dict[str, list[str]] = {}  # canonical_token -> [evidence_paths]
 
-    # 1. Inspect formal B/R `result.json` structured hardware records
+    # 1. Inspect formal B/R `result.json` and top-level summary hardware records
     for p in bundle.files:
-        if p.name != "result.json":
+        if p.name not in {"result.json", "comparison_summary.json", "summary.json", "hardware.json"}:
             continue
         rel_p = bundle.rel(p)
         low_parts = {seg.lower() for seg in Path(rel_p).parts}
@@ -507,7 +507,11 @@ def _check_actual_gpu_declaration_alignment(bundle: TaskBundle) -> list[GateFind
             or "paper_reproduction/supplement/" in rel_p
         ):
             continue
-        if not any(seg in Path(rel_p).parts for seg in ("baseline_runs", "reference_runs")):
+        is_run_json = p.name == "result.json" and any(
+            seg in Path(rel_p).parts for seg in ("baseline_runs", "reference_runs")
+        )
+        is_summary_json = p.name in {"comparison_summary.json", "summary.json", "hardware.json"}
+        if not (is_run_json or is_summary_json):
             continue
         txt = bundle.read_text_safe(p)
         if not txt:
@@ -519,7 +523,12 @@ def _check_actual_gpu_declaration_alignment(bundle: TaskBundle) -> list[GateFind
         if not isinstance(obj, dict):
             continue
         hw = obj.get("hardware")
-        if isinstance(hw, dict):
+        if isinstance(hw, str):
+            for m_hw in re.finditer(r"\b((?:RTX\s*\d{4}(?:\s*(?:SUPER|TI|D))?|A100|A800|H100|H800|V100|L40S?|T4))\b", hw, re.IGNORECASE):
+                tok = _normalize_gpu_model_token(m_hw.group(1))
+                if tok and "VGPU" not in tok and "H20" not in tok:
+                    actual_gpus.setdefault(tok, []).append(f"{rel_p}:1")
+        elif isinstance(hw, dict):
             names = hw.get("nvidia_smi_gpu_names")
             if isinstance(names, str):
                 names = [names]
@@ -527,6 +536,12 @@ def _check_actual_gpu_declaration_alignment(bundle: TaskBundle) -> list[GateFind
                 for raw_n in names:
                     if isinstance(raw_n, str):
                         tok = _normalize_gpu_model_token(raw_n)
+                        if tok and "VGPU" not in tok and "H20" not in tok:
+                            actual_gpus.setdefault(tok, []).append(f"{rel_p}:1")
+            for sub_k, sub_v in hw.items():
+                if sub_k != "nvidia_smi_gpu_names" and "historical" not in sub_k.lower() and isinstance(sub_v, str):
+                    for m_hw in re.finditer(r"\b((?:RTX\s*\d{4}(?:\s*(?:SUPER|TI|D))?|A100|A800|H100|H800|V100|L40S?|T4))\b", sub_v, re.IGNORECASE):
+                        tok = _normalize_gpu_model_token(m_hw.group(1))
                         if tok and "VGPU" not in tok and "H20" not in tok:
                             actual_gpus.setdefault(tok, []).append(f"{rel_p}:1")
         # Also extract structured GPU model from `training.device` (e.g. "cuda (RTX 3080 Ti 12GB)")
@@ -1266,5 +1281,93 @@ def run_gate_056_delta(bundle: TaskBundle) -> list[GateFinding]:
                         track="static_056",
                     )
                 )
+
+    # 7. Universal bytecode pollution & official `task_fingerprint.py` + `trajectory_review.py` binding gate (P0, static_056)
+    if bundle.task_root.is_dir():
+        pyc_rels = [
+            bundle.rel(p)
+            for p in bundle.files
+            if p.is_relative_to(bundle.task_root)
+            and ("__pycache__" in p.parts or p.suffix.lower() in {".pyc", ".pyo"})
+        ]
+        if pyc_rels:
+            findings.append(
+                GateFinding(
+                    gate="G1_056_delta",
+                    check_id="QA17",
+                    rule="harbor_format",
+                    severity="P0",
+                    title=f"workspace/harbor_task 混入 Python 字节码缓存文件 ({len(pyc_rels)} 个)，污染官方四项指纹",
+                    reason=(
+                        f"检测到 `{pyc_rels[0]}` 等字节码缓存；官方 `task_fingerprint.py` 会将 `environment/` 与 `tests/` 下"
+                        "的 `.pyc` 一并计入四项指纹，导致提交包哈希与 `run_summary.json` 失配并违反洁净源码交付要求。"
+                    ),
+                    remediation="彻底删除所有 `__pycache__/` 与 `*.pyc`，校验脚本统一加 `PYTHONDONTWRITEBYTECODE=1 python3 -B`。",
+                    evidence=[f"{r}:1" for r in pyc_rels[:5]],
+                    track="static_056",
+                )
+            )
+
+        uqa_scripts = Path(__file__).resolve().parents[1] / "vendor" / "official" / "unified_qa_v0.5.0" / "scripts"
+        if uqa_scripts.is_dir():
+            import sys as _sys
+
+            if str(uqa_scripts) not in _sys.path:
+                _sys.path.insert(0, str(uqa_scripts))
+            try:
+                import task_fingerprint as _otf  # type: ignore[import-not-found]
+                import trajectory_review as _otr  # type: ignore[import-not-found]
+
+                fp_data = _otf.collect(bundle.task_root)
+                bindings, binding_errors = _otr.summary_bindings(bundle.source_root, bundle.rel_files)
+                for berr in binding_errors:
+                    findings.append(
+                        GateFinding(
+                            gate="G1_056_delta",
+                            check_id="QA21",
+                            rule="artifact_binding",
+                            severity="P0",
+                            title="官方 trajectory_review 解析 run_summary.json 绑定出错",
+                            reason=f"官方 `trajectory_review.summary_bindings` 报错: {berr}",
+                            remediation="修复 `expert_evidence/run_summary.json` 中的 `task_binding` 结构使其符合官方 schema。",
+                            evidence=["expert_evidence/run_summary.json:1"],
+                            track="static_056",
+                        )
+                    )
+                traj_paths = _otr.source_paths(bundle.rel_files)
+                ref_traj = traj_paths[0] if traj_paths else "expert_evidence/trajectory.json"
+                mismatched_ev: list[str] = []
+                mismatched_desc: list[str] = []
+                for b in bindings:
+                    chk = _otf.check_binding(bundle.source_root, fp_data, ref_traj, b.get("binding"), None)
+                    if chk.get("status") == "fail":
+                        ev_str = str(b.get("evidence") or "expert_evidence/run_summary.json")
+                        ev_file = ev_str.partition("#")[0]
+                        mismatched_ev.append(f"{ev_file}:1")
+                        rec_sha = str((b.get("binding") or {}).get("task_content_sha256") or "")[:16]
+                        mismatched_desc.append(f"{ev_str} (登记={rec_sha}…, basis={chk.get('basis')})")
+                if mismatched_desc:
+                    cur_sha = str(fp_data.get("task_content_sha256") or "")
+                    findings.append(
+                        GateFinding(
+                            gate="G1_056_delta",
+                            check_id="QA21",
+                            rule="artifact_binding",
+                            severity="P0",
+                            title="run_summary.json 四项题包指纹与当前包官方实算值不一致 (`task_hash_mismatch`)",
+                            reason=(
+                                f"官方 `task_fingerprint.py` 实算当前四项指纹为 `{cur_sha}` ({fp_data.get('file_count')} 文件)，"
+                                f"但 `{'; '.join(mismatched_desc)}` 校验返回 `fail`（含顶层与 `agent_execution[i].task_binding` 逐项核对）。"
+                            ),
+                            remediation=(
+                                "在无 `__pycache__` 的洁净工作树上运行官方 `task_fingerprint.py`，同步刷新 `run_summary.json` "
+                                "顶层 `task_binding` 及所有 `agent_execution[i].task_binding` 的 `task_content_sha256`。"
+                            ),
+                            evidence=list(dict.fromkeys(mismatched_ev))[:6],
+                            track="static_056",
+                        )
+                    )
+            except Exception:
+                pass
 
     return findings

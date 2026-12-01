@@ -257,6 +257,51 @@ def _check_mkdtemp_privilege_drop_traversal(tree: ast.AST, txt: str, rel_py: str
     return findings
 
 
+def _check_privilege_drop_uid_split(tree: ast.AST, txt: str, rel_py: str) -> list[GateFinding]:
+    """Heuristic cross-function privilege-drop consistency check (P1 advisory):
+    Detect when a verifier passes a literal `user="X"` (via kwargs/Popen) while calling `getpwnam("Y")`
+    inside a `chown` helper where `X != Y` (directory ownership vs child UID `EACCES` split)."""
+    findings: list[GateFinding] = []
+    spawn_users: dict[str, int] = {}
+    chown_users: dict[str, int] = {}
+
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        fn_src = ast.get_source_segment(txt, fn) or ""
+        has_chown = bool(re.search(r"\bos\.chown\b|\bshutil\.chown\b", fn_src))
+        for m_u in re.finditer(r"['\"]user['\"]\s*:\s*['\"]([A-Za-z0-9_.-]+)['\"]|\buser\s*=\s*['\"]([A-Za-z0-9_.-]+)['\"]", fn_src):
+            uname = m_u.group(1) or m_u.group(2)
+            if uname and uname != "root":
+                spawn_users.setdefault(uname, fn.lineno)
+        if has_chown:
+            for m_pw in re.finditer(r"\bgetpwnam\s*\(\s*['\"]([A-Za-z0-9_.-]+)['\"]\s*\)", fn_src):
+                cname = m_pw.group(1)
+                if cname and cname != "root":
+                    chown_users.setdefault(cname, fn.lineno)
+
+    if spawn_users and chown_users and set(spawn_users.keys()).isdisjoint(set(chown_users.keys())):
+        s_u, s_ln = next(iter(spawn_users.items()))
+        c_u, c_ln = next(iter(chown_users.items()))
+        findings.append(
+            GateFinding(
+                gate="G3_fault_attribution",
+                check_id="H04",
+                rule="runtime_failure",
+                severity="P1",
+                title=f"降权启动用户 (`{s_u}`) 与目录 chown 目标用户 (`{c_u}`) 不一致（`0700` 目录 EACCES 高危）",
+                reason=(
+                    f"{rel_py}:{s_ln} 将子进程降权目标设为 `{s_u}`，但 {rel_py}:{c_ln} 的 `chown` 逻辑仍硬编码查找 `{c_u}`；"
+                    "若 `0700` 隔离目录被划给错误 UID，子进程 `chdir`/读写将对全体候选触发 `PermissionError (EACCES)`。"
+                ),
+                remediation="统一从同一份降权配置函数读取目标 `user`/`group` 执行 `chown` 与 `Popen`，切勿跨函数硬编码不同用户名。",
+                evidence=[f"{rel_py}:{s_ln}", f"{rel_py}:{c_ln}"],
+                track="static_056",
+            )
+        )
+    return findings
+
+
 def _check_error_sentinel_and_mixed_penalties(txt: str, rel_py: str) -> list[GateFinding]:
     """Check universal four-branch reward protocol invariants in verifier Python code:
     1. Non-numeric error sentinel object written to formal reward path.
@@ -376,6 +421,7 @@ def run_gate_fault_attribution(bundle: TaskBundle) -> list[GateFinding]:
         findings.extend(_check_nested_def_before_binding(tree, rel_py))
         findings.extend(_check_popen_pipe_wait_deadlock(tree, txt, rel_py))
         findings.extend(_check_mkdtemp_privilege_drop_traversal(tree, txt, rel_py))
+        findings.extend(_check_privilege_drop_uid_split(tree, txt, rel_py))
         findings.extend(_check_error_sentinel_and_mixed_penalties(txt, rel_py))
 
         for node in ast.walk(tree):

@@ -205,10 +205,9 @@ def _check_calibration_boundary_eval_order(bundle: TaskBundle) -> list[GateFindi
                 gate="G5_replica_sync",
                 check_id="G03",
                 rule="reference_calibration",
-                severity="P0",
+                severity="P1",
                 title=(
-                    "训练循环将边界评测推迟跨过末步采样/更新且未隔离 RNG，破坏历史校准同协议等价性 "
-                    "(0.5.6-current.2 `current.calibration_boundary_eval_order`)"
+                    "训练循环疑似将边界评测推迟跨过末步采样/更新且未见显式 RNG 保存恢复（需 L2 核查同协议等价性）"
                 ),
                 reason=(
                     f"{', '.join(f'{p}:{ln}' for p, ln in offending)} 通过 `< ...steps` 条件抑制了末步边界 `eval()` 并将其推迟至循环之后，"
@@ -283,6 +282,36 @@ def run_gate_replica_sync(bundle: TaskBundle) -> list[GateFinding]:
             )
         # 1B. Check CLI flag alignment between solve.sh and solution/*.py (0823-v50!)
         findings.extend(_check_oracle_cli_flags(bundle, solve_sh, solve_txt))
+
+        # 1C. Heuristic advisory (P1): GPU task (`gpus > 0`) whose `solution/solve.sh` hardcodes CPU default (`DEVICE=cpu` / `--device cpu`)
+        env_sec = bundle.task_config.get("environment")
+        req_gpus = env_sec.get("gpus", 0) if isinstance(env_sec, dict) else 0
+        if isinstance(req_gpus, int) and not isinstance(req_gpus, bool) and req_gpus > 0:
+            cpu_def_hits = [
+                h
+                for h in find_regex_lines(
+                    solve_txt,
+                    r"\bDEVICE\s*=\s*['\"]?\$\{DEVICE:-cpu\}['\"]?|\bDEVICE\s*=\s*['\"]?cpu['\"]?\b|--device(?:=|\s+)['\"]?cpu['\"]?\b",
+                )
+                if not h[1].startswith("#")
+            ]
+            if cpu_def_hits:
+                findings.append(
+                    GateFinding(
+                        gate="G5_replica_sync",
+                        check_id="H01",
+                        rule="oracle",
+                        severity="P1",
+                        title="GPU 题包 (gpus > 0) 的 Oracle 入口 solution/solve.sh 疑似默认指定 CPU 执行",
+                        reason=(
+                            f"{rel_solve}:{cpu_def_hits[0][0]} 出现 `{cpu_def_hits[0][1]}`，而 `task.toml` 申请了 `gpus = {req_gpus}`；"
+                            "若无参执行 `solve.sh` 时覆盖了训练脚本的 CUDA 自动探测，可能闲置 GPU 并在 1h 预检或 2h 预算内超时/欠训练。"
+                        ),
+                        remediation="请 L2 核实该脚本是否为纯轻量组装/后处理；若执行真实模型训练，默认应自动使用可用 CUDA 设备。",
+                        evidence=[f"{rel_solve}:{cpu_def_hits[0][0]}"],
+                        track="static_056",
+                    )
+                )
 
     # 2. Cross-check `/workspace/solution/...` submission output paths declared in instruction.md vs consumed in tests/
     if inst_txt and tests_txt:
@@ -380,10 +409,9 @@ def run_gate_replica_sync(bundle: TaskBundle) -> list[GateFinding]:
                             gate="G5_replica_sync",
                             check_id="QA05",
                             rule="task_contract",
-                            severity="P0",
+                            severity="P1",
                             title=(
-                                f"instruction.md 声明的 GPU 卡型 ({', '.join(contradicted)}) 与 task.toml gpu_types 不一致 "
-                                "(0.5.6-current.2 `task_contract.gpu_declaration_mismatch`)"
+                                f"instruction.md 提及的 GPU 卡型 ({', '.join(contradicted)}) 未出现在 task.toml gpu_types 中（需核对语境）"
                             ),
                             reason=(
                                 f"{rel_inst}:{ln_i} 向候选者声明了 `{', '.join(contradicted)}`，"

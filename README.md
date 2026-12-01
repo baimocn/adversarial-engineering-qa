@@ -1,6 +1,6 @@
-# adversarial-engineering-qa (`v4.5.2` · 强制底稿验卷版)
+# adversarial-engineering-qa (`v4.6.0` · 强制底稿验卷与泛化硬闸门版)
 
-面向未提交 AutoResearch / Harbor 论文评测题包的**交付前深度质检、强制底稿验卷与本地预检报告包 Skill**。以官方原装质检脚本为 `L0` 底座，外置五大通用确定性硬闸门（`L1`，严格拆分 `0.5.6-current.2` 静态验收与《返修指引 rev 727》/ 原生 Harbor `TaskConfig` /《ICM 兼容性说明》内场终检双轨），并内嵌映射官方工程六组 + 合同六组的 **L2 四模块闭环对抗精审协议**、**`local_preqa_pack.py` 出卷 → 填卷 → 程序验卷 → 哈希绑定凭条闭环**、单包自愈收敛 Loop 与多题包分域并行 Workflows。
+面向未提交 AutoResearch / Harbor 论文评测题包的**交付前深度质检、强制底稿验卷与本地预检报告包 Skill**。以官方原装质检脚本为 `L0` 底座，外置五大通用硬闸门（`L1`，严格拆分 `0.5.6-current.2` 静态验收与《返修指引 rev 819》/ 原生 Harbor `TaskConfig` /《ICM 兼容性说明》内场终检双轨，并坚持 **「100% 确定性通用不变量判 P0，跨题启发式正则降级 P1 交由 L2 语义核实，零题包目录硬编码」**），内嵌映射官方工程六组 + 合同六组的 **L2 四模块闭环对抗精审协议**、**`local_preqa_pack.py` 出卷 → 填卷 → 程序验卷 → 哈希绑定凭条闭环**、单包自愈收敛 Loop 与多题包分域并行 Workflows。
 
 > [!IMPORTANT]
 > **v4.5 核心变化**：严禁模型仅凭自由文本“没问题”放行题包。必须经 `local_preqa_pack.py prepare` 生成空白考卷 → 模型逐项填满 `preqa_worksheet.json`（6 工程组 + 6 合同组 + 4 项 `0.5.6-current.2` 增量 + 6 项 `rev 727` 终检 + 41 核心项，每项必须给出精确到 `path:start-end` 的真实证据）→ `finalize` 由可信程序验卷并编译与官方严格区分命名的 `<task>_local_preqa_<ver>_<ts>.zip`；只有 `upload_ready == true` 的哈希绑定凭条才能解锁姊妹仓库 `autoresearch-loop` 的真实上传。
@@ -117,6 +117,10 @@ run_workflow(
 
 ## 版本演进
 
+- **`v4.6.0`**：按 **「泛化确定性能力修齐升固、特化启发式规则降级去硬编码」** 原则与最新《返修指引 rev 819》全面升级：
+  - **补齐 4 项跨题 100% 确定性通用硬闸门（`P0`，零误报）**：① `G1_056_delta` 直接对接官方 `task_fingerprint.collect` + `trajectory_review.summary_bindings` + `task_fingerprint.check_binding`（覆盖顶层 `task_binding` 与全部 `agent_execution[i].task_binding` 失配，消除 `audit_current --prepare-only` 不验指纹绑定的盲区）；② `G1_056_delta` 阻断 `workspace/harbor_task/` 混入 `__pycache__`/`*.pyc` 污染官方四项指纹；③ `G4_rollout_rev689` + `TaskBundle` 从 `.zip` `external_attr` 实读权限位，阻断 `0444` 等异常权限 `.dockerignore`（rev 819 构建 #10）；④ `G1_056_delta` 实测 GPU 提取扩展支持 `optimization_evidence/comparison_summary.json` 等结构化汇总文件。
+  - **严格降级特化/启发式规则（`P0 → P1`）并剥离题包目录名硬编码**：① 将 `G5_replica_sync` 中基于正则的训练循环边界 `eval()` 顺序启发式与 `instruction.md` 提及多批次 GPU 名正则比对由 `P0` 降级为 `P1`（防止误杀普通循环与诚实披露多卡校准背景）；② 新增的跨题启发式检测——GPU 题 `solve.sh` 默认 `DEVICE=cpu`（`G5`）、降权 `Popen(user=...)` 与 `chown` `getpwnam(...)` 用户名分裂（`G3`）、全环境段显式写 `cpus`/`memory_mb`（rev 819 执行 #6，`G4`）、无 `RLIMIT_NPROC` 但用通用共享 UID 未限 BLAS 线程（`G4`）——统一严控为 `P1` 预警交由 L2 核实；③ 清除 `local_preqa_pack.py` 中所有特定题目历史目录名硬编码，改为通用归档前后缀规则。
+  - **只读冷启动审计枚举闭环**：`local_preqa_pack.py` 的 `blast_radius_ledger` 新增 `"confirmed_defect"` 标准处置值（保持 `inspection_complete: true` 并自动注入 `static_056` 阻断项令 `upload_ready: false`），配套新增 `v4.6` 回归单测。
 - **`v4.5.2`**：修复验卷器对 **0 字节核心文件** 的误判（真实包 0823 实测暴露）：此前 `expected_lines = max(1, _count_lines(fp))` 把空文件当成 1 行，`read_ranges` 填 `[]` 或 `[[1,1]]` 都被判「未覆盖全文」，凭条永远无法 `upload_ready`。现改为：`prepare` 对空文件写 `lines: 0`；`finalize` 对 0 行文件要求 `read_ranges == []`（填任何区间视为伪造阅读）。新增单测 `test_empty_file_read_ranges_must_be_empty_list`（`[]` 必过 / `[[1,1]]` 必拒）。14/14 通过。
 - **`v4.5.1`**：验卷器加固与首套单测（修复 `v4.5.0` 评估中发现的 3 个真实缺陷 + 1 个澄清）：
   - **关闭 `advisory` 降级漏洞**：此前 finding 的阻断权重被 `status == "fail"` 门控，模型只需把真实违规标为 `advisory` 即可把 `P0` 降为 `P1` 放行。现改为由规则决定——显式 `blocking: true` 不可被软状态降级；`advisory` 下只有显式 `severity: P1/P2` 才视为非阻断（[local_preqa_pack.py `_resolve_finding_blocking`](scripts/local_preqa_pack.py)）。
