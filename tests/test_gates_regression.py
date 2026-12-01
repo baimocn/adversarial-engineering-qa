@@ -694,6 +694,67 @@ def apply_ll():
             self.assertTrue(any("提及的 GPU 卡型" in f.title and f.severity == "P1" for f in f5), f5)
             self.assertTrue(any("chown 目标用户" in f.title and f.severity == "P1" for f in f3), f3)
 
+    def test_v461_public_dev_verifier_symmetry_and_unconditional_rejection_scope(self) -> None:
+        """v4.6.1: Verify G5 catches public Dev vs Verifier `SimpleNamespace` / contract cap drift (P1)
+        and G2 extracts `CandidateError` branches with `unconditional` vs `conditional` scope."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "bundle"
+            ht = _make_minimal_bundle(root)
+            # 1. Public Dev evaluate.py rebuilds fixed-key SimpleNamespace missing `seq_len` & `**dims`
+            starter = ht / "environment" / "starter"
+            starter.mkdir(parents=True, exist_ok=True)
+            (starter / "evaluate.py").write_text(
+                "import json\nfrom types import SimpleNamespace\n"
+                "def main():\n"
+                "    dims = {'d_model': 64}\n"
+                "    dims.update(json.load(open('model_config.json')))\n"
+                "    model_cfg = SimpleNamespace(task_name='cls', d_model=dims['d_model'], dropout=0.1)\n",
+                encoding="utf-8",
+            )
+            # Formal verifier injects `seq_len` and unpacks `**dims`
+            (ht / "tests" / "grader.py").write_text(
+                "import json\nfrom types import SimpleNamespace\n"
+                "class CandidateError(Exception): pass\n"
+                "def score(members, custom=False):\n"
+                "    dims = {'d_model': 64, 'dropout': 0.1}\n"
+                "    dims.update(json.load(open('model_config.json')))\n"
+                "    dims['task_name'] = 'cls'\n"
+                "    dims['seq_len'] = 256\n"
+                "    model_cfg = SimpleNamespace(**dims)\n"
+                "    if len(set(len(m['views']) for m in members)) != 1:\n"
+                "        raise CandidateError('FORMAT_ERROR', 'All members must declare same views')\n"
+                "    if custom:\n"
+                "        if len(members) > 8:\n"
+                "            raise CandidateError('READOUT_ERROR', 'custom member cap')\n",
+                encoding="utf-8",
+            )
+            # Shared contract drift in public_eval
+            pub_eval = ht / "environment" / "public_eval"
+            pub_eval.mkdir(parents=True, exist_ok=True)
+            (pub_eval / "submission_contract.py").write_text("MAX_VIEW_MEMBERS = 16\n", encoding="utf-8")
+            (ht / "tests" / "submission_contract.py").write_text("MAX_VIEW_MEMBERS = 24\nMAX_NEW_CAP = 100\n", encoding="utf-8")
+
+            b = load_bundle(root)
+            try:
+                f2, surf = run_gate_contract_surface(b)
+                f5 = run_gate_replica_sync(b)
+            finally:
+                b.cleanup()
+
+            self.assertTrue(
+                any("候选模型配置透传/协议注入疑似不对称" in f.title and f.severity == "P1" for f in f5),
+                f5,
+            )
+            self.assertTrue(
+                any("顶层限额常量不一致" in f.title and f.severity == "P1" for f in f5),
+                f5,
+            )
+            rej = surf.get("verifier_rejection_branches", [])
+            uncond = [r for r in rej if "same views" in r.get("excerpt", "") and r.get("scope") == "unconditional"]
+            cond = [r for r in rej if "custom member cap" in r.get("excerpt", "") and str(r.get("scope", "")).startswith("conditional")]
+            self.assertEqual(len(uncond), 1, rej)
+            self.assertEqual(len(cond), 1, rej)
+
 
 if __name__ == "__main__":
     unittest.main()

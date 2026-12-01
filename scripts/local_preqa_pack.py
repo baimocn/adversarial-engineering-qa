@@ -73,7 +73,7 @@ import engineering_review as official_eng  # type: ignore  # noqa: E402
 import task_fingerprint as official_tf  # type: ignore  # noqa: E402
 
 REPORT_KIND = "LOCAL_ADVERSARIAL_PREQA"
-ENGINE_VERSION = "local-preqa-v4.6.0"
+ENGINE_VERSION = "local-preqa-v4.6.1"
 
 CORE_SECTIONS = ("core", "format", "current_standard")
 
@@ -105,6 +105,20 @@ CURRENT_056_DELTA_SPECS: list[dict[str, str]] = [
         "rule": "artifact_binding",
         "title": "harbor-task-inputs-v1 四项受检输入指纹与 run_summary.json 实时一致",
         "guidance": "核对 workspace/harbor_task 四项受检输入实算 SHA-256 与 expert_evidence/run_summary.json 中当前生效 task_content_sha256 是否逐位一致（无陈旧指纹或 .pyc 污染）。",
+    },
+    {
+        "id": "C056-DEV-PARITY",
+        "owner_id": "QA11",
+        "rule": "public_dev",
+        "title": "公开 Dev 评分入口与正式 Verifier 入口的候选配置透传/协议注入/加载口径同构",
+        "guidance": "严禁仅测默认模型 Happy Path：并排核对 environment/**/evaluate*.py 与 tests/*.py 的配置 JSON 自定义超参透传（**dims）、协议锁定键（如 seq_len/enc_in/num_class）、模块发现顺序、strict 权重加载及同名契约副本常量是否完全一致。",
+    },
+    {
+        "id": "C056-SCOPE-DISCLOSURE",
+        "owner_id": "QA05",
+        "rule": "task_contract",
+        "title": "tests/ 全局无条件硬门在默认/非 custom 分支下的明文契约披露（防相邻条款语义遮蔽）",
+        "guidance": "逐条核对 tests/ 中 scope=='unconditional' 的拒绝分支（如成员等视图数、双 profile 禁 *args/**kwargs、体积/条数硬门）是否在 instruction.md 默认/普通模式下明文披露，严禁以子模式张量形状或算术预算乘积脑补替代。",
     },
 ]
 

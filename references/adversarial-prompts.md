@@ -39,10 +39,12 @@
 
 ### 模块 M2：`task_contract` + `public_dev` + `timeout_budget` 契约表面反查（`QA11 / QA05 / QA15 / F05`）
 围绕 `l2_audit_targets.m2_contract_and_dev`（`instruction.md`、`task.toml`、`environment/public_eval/*`、`environment/starter/*`）反向核查：
-1. **反向守卫契约对齐（诚实强候选防误杀）**：
-   - 逐一对照 `contract_surface.json` 中的 `verifier_rejection_branches`、`capacity_constants` 及 `tests/` 中的 AST/导入/白名单/文件扫描守卫，检查每一条影响合法方案的限制（文件 vs 目录名、字符 vs UTF-8 字节、扫描扩展名是否波及 `.md/.txt` 非执行文档、静态白名单是否排除题面宣称允许的符号/调用/合法语法如 `nonlocal` 或合法动态 `import`、子阶段推理超时、权重/源码体积硬上限、配置键白名单）是否均在 `instruction.md + V_public` 准确公开。
+1. **反向守卫契约对齐与作用域防遮蔽检验（诚实强候选防误杀）**：
+   - 逐一对照 `contract_surface.json` 中的 `verifier_rejection_branches`（关注 `scope == "unconditional"` vs `"conditional"`）、`capacity_constants` 及 `tests/` 中的 AST/导入/白名单/文件扫描守卫，检查每一条影响合法方案的限制（文件 vs 目录名、字符 vs UTF-8 字节、扫描扩展名是否波及 `.md/.txt` 非执行文档、静态白名单是否排除题面宣称允许的符号/调用/合法语法如 `@torch.no_grad()` 或 `nonlocal`、子阶段推理超时、权重/源码体积硬上限、配置键白名单）是否均在 `instruction.md + V_public` 准确公开。
+   - **防相邻条款语义遮蔽（Scope-Masking 铁律）**：若某条硬门在 `tests/` 中处于 `scope == "unconditional"`（对全部模式/全部 `readout`/全部 `profile` 无条件生效），必须验证 `instruction.md` 在**默认/普通模式**下同样给出了明文约束——**严禁**拿某个可选子模式的张量接口（如 `custom` 模式下的矩形张量 `[M, V, ...]`）或算术预算乘积（如 `members × views ≤ 24`）去脑补代替普通 `logits`/`affine` 模式下的等视图数或同构要求！
    - **反证检查**：发现疑似未披露项时，必须 `grep` 核实 `instruction.md` 与 `starter/` 确实无对应声明，并给出最小可触发反例。
-2. **公开 Dev 入口可用性与结果隔离（`public_dev`）**：
+2. **公开 Dev 入口 ↔ 正式 Verifier 入口同构对账与结果隔离（`public_dev`）**：
+   - **严禁仅测默认模型 Happy Path**：必须将公开 Dev 评分器（`starter/evaluate*.py` / `public_eval/evaluate*.py`）与正式评分器（`tests/*.py`）并排比对——① 候选配置 JSON 校验、自定义方法超参动态透传（`**dims`）与协议锁定注入字段集（如 `seq_len`、`enc_in`、`num_class`）是否完全同构；② 模型模块发现顺序、checkpoint 解包与 `strict` 加载策略是否一致；③ `public_eval/` 与 `tests/` 同名契约模块是否同步。凡题面允许的合法自定义提交在正式侧支持而在公开 Dev 侧触发 `AttributeError`/形状失配，一律判 `QA11 FAIL`！
    - 核查 `public_eval/` 脚本（如 `eval_dev.py`、`run_round.sh`、`evaluate.py`）：启动前是否清理旧 `results*.json`（避免本轮失败后残留上轮分数被误读）？覆盖训练步数/提前结束时是否仍正确评估最终模型（而非误报 step-0 初始分）？自定义入口 CLI 参数契约是否与题面一致？
 3. **真实整链超时预算（`timeout_budget`）**：
    - 按真实串并行与共享 deadline 核算：公开 Dev 默认命令（含多 seed 串行）是否在 2h (`7200s`) 整链内可控收敛？是否存在单个子进程预算总和超出共享上限且无全局截止、或未披露的子阶段推理超时导致候选被拒？

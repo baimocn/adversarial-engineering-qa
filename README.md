@@ -1,4 +1,4 @@
-# adversarial-engineering-qa (`v4.6.0` · 强制底稿验卷与泛化硬闸门版)
+# adversarial-engineering-qa (`v4.6.1` · 强制底稿验卷与泛化硬闸门版)
 
 面向未提交 AutoResearch / Harbor 论文评测题包的**交付前深度质检、强制底稿验卷与本地预检报告包 Skill**。以官方原装质检脚本为 `L0` 底座，外置五大通用硬闸门（`L1`，严格拆分 `0.5.6-current.2` 静态验收与《返修指引 rev 819》/ 原生 Harbor `TaskConfig` /《ICM 兼容性说明》内场终检双轨，并坚持 **「100% 确定性通用不变量判 P0，跨题启发式正则降级 P1 交由 L2 语义核实，零题包目录硬编码」**），内嵌映射官方工程六组 + 合同六组的 **L2 四模块闭环对抗精审协议**、**`local_preqa_pack.py` 出卷 → 填卷 → 程序验卷 → 哈希绑定凭条闭环**、单包自愈收敛 Loop 与多题包分域并行 Workflows。
 
@@ -117,6 +117,9 @@ run_workflow(
 
 ## 版本演进
 
+- **`v4.6.1`**：沉淀实战双端漂移与相邻条款语义遮蔽两类跨题通用盲区（严格遵循「启发式判 `P1`、零题目硬编码」）：
+  - **公开 Dev ↔ 正式 Verifier 配置透传与共享契约同构检测（`G5_replica_sync` `P1` + `C056-DEV-PARITY` 必答卷项）**：AST 解析 `environment/**/evaluate*.py` 与 `tests/*.py` 的候选模型配置 `SimpleNamespace(...)` 构造，当正式侧使用 `**dict` 动态透传自定义超参或锁定注入协议键（如 `seq_len`）而公开 Dev 侧遗漏时触发 `P1` 预警；同时自动比对 `environment/public_eval/*.py` 与 `tests/*.py` 同名契约模块的顶层限额常量漂移。
+  - **候选硬门拒绝分支提取补全与作用域标注（`G2_contract_surface` + `C056-SCOPE-DISCLOSURE` 必答卷项）**：补齐 `CandidateError` / `FORMAT_ERROR` / `READOUT_ERROR` / `ContractViolation` 等硬门分支提取，并通过父节点链自动标注 `scope: "unconditional"` vs `"conditional (...)"`；同步升级 `M2_contract_and_dev` 审查协议，严禁拿可选子模式张量形状（如 `custom` `[M, V, ...]`）或算术预算乘积脑补替代全局默认模式下的明文契约披露。
 - **`v4.6.0`**：按 **「泛化确定性能力修齐升固、特化启发式规则降级去硬编码」** 原则与最新《返修指引 rev 819》全面升级：
   - **补齐 4 项跨题 100% 确定性通用硬闸门（`P0`，零误报）**：① `G1_056_delta` 直接对接官方 `task_fingerprint.collect` + `trajectory_review.summary_bindings` + `task_fingerprint.check_binding`（覆盖顶层 `task_binding` 与全部 `agent_execution[i].task_binding` 失配，消除 `audit_current --prepare-only` 不验指纹绑定的盲区）；② `G1_056_delta` 阻断 `workspace/harbor_task/` 混入 `__pycache__`/`*.pyc` 污染官方四项指纹；③ `G4_rollout_rev689` + `TaskBundle` 从 `.zip` `external_attr` 实读权限位，阻断 `0444` 等异常权限 `.dockerignore`（rev 819 构建 #10）；④ `G1_056_delta` 实测 GPU 提取扩展支持 `optimization_evidence/comparison_summary.json` 等结构化汇总文件。
   - **严格降级特化/启发式规则（`P0 → P1`）并剥离题包目录名硬编码**：① 将 `G5_replica_sync` 中基于正则的训练循环边界 `eval()` 顺序启发式与 `instruction.md` 提及多批次 GPU 名正则比对由 `P0` 降级为 `P1`（防止误杀普通循环与诚实披露多卡校准背景）；② 新增的跨题启发式检测——GPU 题 `solve.sh` 默认 `DEVICE=cpu`（`G5`）、降权 `Popen(user=...)` 与 `chown` `getpwnam(...)` 用户名分裂（`G3`）、全环境段显式写 `cpus`/`memory_mb`（rev 819 执行 #6，`G4`）、无 `RLIMIT_NPROC` 但用通用共享 UID 未限 BLAS 线程（`G4`）——统一严控为 `P1` 预警交由 L2 核实；③ 清除 `local_preqa_pack.py` 中所有特定题目历史目录名硬编码，改为通用归档前后缀规则。

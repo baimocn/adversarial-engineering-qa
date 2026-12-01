@@ -165,20 +165,40 @@ def _extract_python_rejection_branches_and_limits(
             if val is not None and val > 100:
                 cap_consts.append({"file": rel_path, "line": node.lineno, "name": target_name, "value": val})
 
+    parent_map: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[child] = parent
+
+    def _enclosing_if_conditions(node: ast.AST) -> list[str]:
+        guards: list[str] = []
+        cur = parent_map.get(node)
+        while cur is not None and not isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(cur, ast.If):
+                csrc = ast.get_source_segment(text, cur.test) or lines[cur.lineno - 1].strip()
+                guards.append(csrc)
+            cur = parent_map.get(cur)
+        guards.reverse()
+        return guards
+
     for node in ast.walk(tree):
         if isinstance(node, ast.If):
             body_src = snippet(node.lineno, getattr(node, "end_lineno", node.lineno + 5))
             if re.search(
-                r"-10(?:\.0)?\b|GateFail|HardGate|violation|forbidden|disallowed|reject|illegal",
+                r"-10(?:\.0)?\b|GateFail|HardGate|CandidateError|ContractViolation|FormatError|"
+                r"FORMAT_ERROR|ARCHITECTURE_ERROR|READOUT_ERROR|QUALITY_GATE|PROVENANCE_ERROR|"
+                r"write_candidate_violation|violation|forbidden|disallowed|reject|illegal",
                 body_src,
                 re.IGNORECASE,
             ):
                 cond_src = ast.get_source_segment(text, node.test) or lines[node.lineno - 1].strip()
+                outer_guards = _enclosing_if_conditions(node)
                 branches.append(
                     {
                         "file": rel_path,
                         "line": node.lineno,
                         "condition": cond_src,
+                        "scope": f"conditional ({' && '.join(outer_guards)})" if outer_guards else "unconditional",
                         "excerpt": body_src,
                     }
                 )

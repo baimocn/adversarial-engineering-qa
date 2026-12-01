@@ -225,6 +225,174 @@ def _check_calibration_boundary_eval_order(bundle: TaskBundle) -> list[GateFindi
     return findings
 
 
+def _extract_model_cfg_namespace_spec(py_text: str) -> dict[str, object] | None:
+    """AST-extract candidate model config `SimpleNamespace(...)` construction in scripts that load a config JSON."""
+    if "SimpleNamespace" not in py_text or ".json" not in py_text:
+        return None
+    try:
+        tree = ast.parse(py_text)
+    except SyntaxError:
+        return None
+
+    for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        # Collect dict literal & subscript assignments (`dims = {...}`, `dims["k"] = ...`) inside the function
+        dict_keys_by_var: dict[str, set[str]] = {}
+        for stmt in ast.walk(fn):
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                tgt = stmt.targets[0]
+                if isinstance(tgt, ast.Name) and isinstance(stmt.value, ast.Dict):
+                    ks = {k.value for k in stmt.value.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+                    dict_keys_by_var.setdefault(tgt.id, set()).update(ks)
+                elif (
+                    isinstance(tgt, ast.Subscript)
+                    and isinstance(tgt.value, ast.Name)
+                    and isinstance(tgt.slice, ast.Constant)
+                    and isinstance(tgt.slice.value, str)
+                ):
+                    dict_keys_by_var.setdefault(tgt.value.id, set()).add(tgt.slice.value)
+
+        # Look for `model_cfg = SimpleNamespace(...)` (or `SimpleNamespace` passed to `Model(...)`)
+        candidates: list[tuple[int, set[str], bool]] = []
+        for stmt in ast.walk(fn):
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                var_name = stmt.targets[0].id
+                if "model" in var_name.lower() and isinstance(stmt.value, ast.Call):
+                    func = stmt.value.func
+                    fname = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+                    if fname == "SimpleNamespace":
+                        explicit_keys: set[str] = set()
+                        has_kwargs_unpack = False
+                        for kw in stmt.value.keywords:
+                            if kw.arg is None:
+                                has_kwargs_unpack = True
+                                if isinstance(kw.value, ast.Name):
+                                    explicit_keys.update(dict_keys_by_var.get(kw.value.id, set()))
+                            else:
+                                explicit_keys.add(kw.arg)
+                        candidates.append((stmt.lineno, explicit_keys, has_kwargs_unpack))
+        if candidates:
+            lineno, explicit_keys, has_kwargs_unpack = candidates[-1]
+            return {"line": lineno, "keys": explicit_keys, "has_kwargs_unpack": has_kwargs_unpack}
+    return None
+
+
+def _extract_top_numeric_caps(py_text: str) -> dict[str, int | float]:
+    caps: dict[str, int | float] = {}
+    try:
+        tree = ast.parse(py_text)
+    except SyntaxError:
+        return caps
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if re.match(r"^(?:MAX_|MIN_|.*_LIMIT$)", name):
+                try:
+                    val = ast.literal_eval(node.value)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        caps[name] = val
+                except Exception:
+                    pass
+    return caps
+
+
+def _check_public_dev_verifier_symmetry(bundle: TaskBundle) -> list[GateFinding]:
+    """Heuristic P1 check: compare public Dev scripts (`environment/**/evaluate*.py`, `public_eval/*.py`)
+    against formal Verifier scripts (`tests/*.py`) for config passthrough/injection & shared contract drift."""
+    findings: list[GateFinding] = []
+    env_dir = bundle.task_root / "environment"
+    tests_dir = bundle.task_root / "tests"
+    if not env_dir.is_dir() or not tests_dir.is_dir():
+        return findings
+
+    dev_evals = sorted(p for p in env_dir.rglob("evaluate*.py") if p.is_file())
+    test_pys = sorted(p for p in tests_dir.glob("*.py") if p.is_file())
+
+    # 1. Config `SimpleNamespace` symmetry between public Dev `evaluate*.py` and formal `tests/*.py`
+    ver_specs: list[tuple[str, dict[str, object]]] = []
+    for tp in test_pys:
+        txt = bundle.read_text_safe(tp)
+        spec = _extract_model_cfg_namespace_spec(txt) if txt else None
+        if spec:
+            ver_specs.append((bundle.rel(tp), spec))
+
+    if ver_specs and dev_evals:
+        ver_rel, ver_spec = ver_specs[0]
+        ver_keys = set(ver_spec["keys"])  # type: ignore[arg-type]
+        ver_unpack = bool(ver_spec["has_kwargs_unpack"])
+        for dp in dev_evals:
+            dtxt = bundle.read_text_safe(dp)
+            dspec = _extract_model_cfg_namespace_spec(dtxt) if dtxt else None
+            if not dspec:
+                continue
+            dev_rel = bundle.rel(dp)
+            dev_keys = set(dspec["keys"])  # type: ignore[arg-type]
+            dev_unpack = bool(dspec["has_kwargs_unpack"])
+            missing_keys = sorted(ver_keys - dev_keys)
+            if missing_keys or (ver_unpack and not dev_unpack):
+                findings.append(
+                    GateFinding(
+                        gate="G5_replica_sync",
+                        check_id="QA11",
+                        rule="public_dev",
+                        severity="P1",
+                        title="公开 Dev 评测入口与正式 Verifier 的候选模型配置透传/协议注入疑似不对称",
+                        reason=(
+                            f"`{dev_rel}:{dspec['line']}` 构造 `model_cfg` 时"
+                            + (f"缺少正式侧 `{ver_rel}:{ver_spec['line']}` 注入的键 `{missing_keys}`" if missing_keys else "")
+                            + ("；" if missing_keys and (ver_unpack and not dev_unpack) else "")
+                            + (
+                                f"未使用 `**dict` 透传候选 JSON 自定义超参字段（正式侧 `{ver_rel}:{ver_spec['line']}` 支持动态透传）"
+                                if (ver_unpack and not dev_unpack)
+                                else ""
+                            )
+                            + "，可能导致合法使用自定义超参或协议属性（如 `seq_len`）的模型在公开 Dev 崩溃。"
+                        ),
+                        remediation=(
+                            f"将 `{dev_rel}` 的候选配置构造对齐 `{ver_rel}`（保留默认键、透传非协议自定义键并锁定协议键），"
+                            "若该文件属 `TRUSTED_HASHES` 冻结面请同步刷新对应 SHA-256。"
+                        ),
+                        evidence=[f"{dev_rel}:{dspec['line']}", f"{ver_rel}:{ver_spec['line']}"],
+                        track="static_056",
+                    )
+                )
+
+    # 2. Shared contract module constant drift (`environment/public_eval/<name>.py` vs `tests/<name>.py`)
+    pub_eval_dir = env_dir / "public_eval"
+    if pub_eval_dir.is_dir():
+        for pub_py in sorted(pub_eval_dir.glob("*.py")):
+            if pub_py.name.startswith("evaluate"):
+                continue
+            test_py = tests_dir / pub_py.name
+            if not test_py.is_file():
+                continue
+            ptxt = bundle.read_text_safe(pub_py) or ""
+            ttxt = bundle.read_text_safe(test_py) or ""
+            pcaps = _extract_top_numeric_caps(ptxt)
+            tcaps = _extract_top_numeric_caps(ttxt)
+            common_names = sorted(set(pcaps) & set(tcaps))
+            mismatched = [k for k in common_names if pcaps[k] != tcaps[k]]
+            only_in_tests = sorted(set(tcaps) - set(pcaps))
+            if mismatched or only_in_tests:
+                findings.append(
+                    GateFinding(
+                        gate="G5_replica_sync",
+                        check_id="QA11",
+                        rule="public_dev",
+                        severity="P1",
+                        title=f"公开评测模块 public_eval/{pub_py.name} 与 tests/{test_py.name} 顶层限额常量不一致",
+                        reason=(
+                            f"`{bundle.rel(pub_py)}` 与 `{bundle.rel(test_py)}` 同名契约模块出现常量漂移："
+                            f"值冲突 `{mismatched}`，仅正式侧存在 `{only_in_tests}`。"
+                        ),
+                        remediation="同步 `environment/public_eval/` 与 `tests/` 同名契约副本中的限额常量与校验规则。",
+                        evidence=[f"{bundle.rel(pub_py)}:1", f"{bundle.rel(test_py)}:1"],
+                        track="static_056",
+                    )
+                )
+
+    return findings
+
+
 def run_gate_replica_sync(bundle: TaskBundle) -> list[GateFinding]:
     findings: list[GateFinding] = []
 
@@ -423,5 +591,8 @@ def run_gate_replica_sync(bundle: TaskBundle) -> list[GateFinding]:
                         )
                     )
                     break
+
+    # 4. Public Dev vs formal Verifier config passthrough & shared contract symmetry (v4.6.1 P1 advisory)
+    findings.extend(_check_public_dev_verifier_symmetry(bundle))
 
     return findings
