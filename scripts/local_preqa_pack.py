@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Adversarial Pre-QA Worksheet, Validator & Distinctly-Named ZIP Report Compiler (`local_preqa_pack.py`, v4.5).
+"""Local Adversarial Pre-QA Worksheet, Validator & Distinctly-Named ZIP Report Compiler (`local_preqa_pack.py`, v4.5.1).
 
 Why this exists
 ---------------
@@ -73,7 +73,7 @@ import engineering_review as official_eng  # type: ignore  # noqa: E402
 import task_fingerprint as official_tf  # type: ignore  # noqa: E402
 
 REPORT_KIND = "LOCAL_ADVERSARIAL_PREQA"
-ENGINE_VERSION = "local-preqa-v4.5"
+ENGINE_VERSION = "local-preqa-v4.5.1"
 
 CORE_SECTIONS = ("core", "format", "current_standard")
 
@@ -646,6 +646,38 @@ def _is_meaningful_summary(val: Any) -> bool:
     return bool(official_eng._specific(s))
 
 
+_NA_GENERIC_PATTERNS = re.compile(
+    r"^(?:不适用|无需|没有|不存在|n/?a|not applicable|none|无此|无相关)[。！!.\s]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_na_justified(summary: Any) -> bool:
+    """`not_applicable` must cite a package-specific fact, not a bare 'N/A'."""
+    if not _is_meaningful_summary(summary):
+        return False
+    return not _NA_GENERIC_PATTERNS.match(str(summary).strip())
+
+
+def _resolve_finding_blocking(finding: dict[str, Any], status: str) -> bool:
+    """A finding's blocking weight is decided by the rule it cites, never demoted by a soft status.
+
+    Official reviewers require an explicit `blocking` boolean on every finding. We honour it when
+    supplied. Otherwise the finding is blocking unless the reviewer explicitly marked the row
+    `advisory` AND supplied a `severity` of P1/P2 — a bare `advisory` with a P0-worded finding
+    must not slip through as a warning.
+    """
+    supplied = finding.get("blocking")
+    if isinstance(supplied, bool):
+        return supplied
+    if "blocking" in finding:
+        return supplied is not False
+    sev = str(finding.get("severity") or "").strip().upper()
+    if status == "advisory":
+        return sev in {"P0", ""}
+    return True
+
+
 def _validate_positioned_evidence_list(
     root: Path,
     refs: Any,
@@ -706,16 +738,20 @@ def _validate_custom_check_list(
             row_errors.append(f"{cid} 尚未完成审阅（status={status!r}）")
         if not _is_meaningful_summary(summary):
             row_errors.append(f"{cid} 缺少具体核验结论（严禁泛化填'通过'或留空）")
+        raw_f = raw.get("findings")
+        if not isinstance(raw_f, list):
+            row_errors.append(f"{cid}.findings 必须是数组")
+            raw_f = []
+        if status == "not_applicable" and raw_f:
+            row_errors.append(f"{cid} 声明 not_applicable 却附带了 {len(raw_f)} 条 findings，自相矛盾")
+        if status == "not_applicable" and not _is_na_justified(summary):
+            row_errors.append(f"{cid} not_applicable 必须给出针对本题的具体不适用理由（引用包内事实），不得泛化")
         if status != "not_applicable":
             try:
                 ev = _validate_positioned_evidence_list(root, raw.get("evidence"), cid, require_line_or_anchor=True)
             except (ValueError, OSError) as exc:
                 row_errors.append(str(exc))
 
-        raw_f = raw.get("findings") or []
-        if not isinstance(raw_f, list):
-            row_errors.append(f"{cid}.findings 必须是数组")
-            raw_f = []
         for f in raw_f:
             if not isinstance(f, dict) or not _is_meaningful_summary(f.get("reason")) or not _is_meaningful_summary(f.get("remediation")):
                 row_errors.append(f"{cid} 的 finding 必须包含具体的 reason 与 remediation")
@@ -725,7 +761,7 @@ def _validate_custom_check_list(
             except (ValueError, OSError) as exc:
                 row_errors.append(str(exc))
                 continue
-            blocking = f.get("blocking", True) is not False and status == "fail"
+            blocking = _resolve_finding_blocking(f, status)
             norm_f = {
                 "track": track,
                 "check_id": spec["owner_id"],
@@ -993,13 +1029,21 @@ def finalize_preqa(
                 row_errs.append(f"核心检查项 {cid} 未完成审阅（status={status!r}）")
             if not _is_meaningful_summary(summ):
                 row_errs.append(f"核心检查项 {cid} 缺少针对本题的具体核验结论")
+            raw_cf = raw.get("findings") or []
+            if not isinstance(raw_cf, list):
+                row_errs.append(f"{cid}.findings 必须是数组")
+                raw_cf = []
+            if status == "not_applicable" and raw_cf:
+                row_errs.append(f"核心检查项 {cid} 声明 not_applicable 却附带了 findings，自相矛盾")
+            if status == "not_applicable" and not _is_na_justified(summ):
+                row_errs.append(f"核心检查项 {cid} not_applicable 必须给出针对本题的具体不适用理由，不得泛化")
             if status != "not_applicable":
                 try:
                     ev = _validate_positioned_evidence_list(cand_root, raw.get("evidence"), cid, require_line_or_anchor=True)
                 except (ValueError, OSError) as exc:
                     row_errs.append(str(exc))
 
-            for f in raw.get("findings") or []:
+            for f in raw_cf:
                 if not isinstance(f, dict) or not _is_meaningful_summary(f.get("reason")) or not _is_meaningful_summary(f.get("remediation")):
                     row_errs.append(f"{cid} 的 finding 缺少具体 reason 或 remediation")
                     continue
@@ -1008,7 +1052,7 @@ def finalize_preqa(
                 except (ValueError, OSError) as exc:
                     row_errs.append(str(exc))
                     continue
-                blocking = f.get("blocking", True) is not False and status == "fail"
+                blocking = _resolve_finding_blocking(f, status)
                 nf = {
                     "track": "static_056",
                     "check_id": cid,
@@ -1154,8 +1198,14 @@ def finalize_preqa(
 
         s056_blocking = sum(1 for f in all_findings if f.get("track") == "static_056" and f.get("blocking", True))
         r727_blocking = sum(1 for f in all_findings if f.get("track") == "rollout_rev727" and f.get("blocking", True))
-        s056_adv = sum(1 for a in advisories if a.get("track") == "static_056")
-        r727_adv = sum(1 for a in advisories if a.get("track") == "rollout_rev727")
+        # A reviewer finding marked non-blocking is still a finding: keep it in the report and
+        # surface it as a WARN-level advisory instead of silently dropping it into a PASS.
+        s056_adv = sum(1 for a in advisories if a.get("track") == "static_056") + sum(
+            1 for f in all_findings if f.get("track") == "static_056" and f.get("blocking", True) is False
+        )
+        r727_adv = sum(1 for a in advisories if a.get("track") == "rollout_rev727") + sum(
+            1 for f in all_findings if f.get("track") == "rollout_rev727" and f.get("blocking", True) is False
+        )
 
         inspection_complete = len(inspection_issues) == 0
         static_056_decision = "FAIL" if (s056_blocking > 0 or not inspection_complete) else ("WARN" if s056_adv > 0 else "PASS")

@@ -1,4 +1,4 @@
-# adversarial-engineering-qa (`v4.5.0` · 强制底稿验卷版)
+# adversarial-engineering-qa (`v4.5.1` · 强制底稿验卷版)
 
 面向未提交 AutoResearch / Harbor 论文评测题包的**交付前深度质检、强制底稿验卷与本地预检报告包 Skill**。以官方原装质检脚本为 `L0` 底座，外置五大通用确定性硬闸门（`L1`，严格拆分 `0.5.6-current.2` 静态验收与《返修指引 rev 727》/ 原生 Harbor `TaskConfig` /《ICM 兼容性说明》内场终检双轨），并内嵌映射官方工程六组 + 合同六组的 **L2 四模块闭环对抗精审协议**、**`local_preqa_pack.py` 出卷 → 填卷 → 程序验卷 → 哈希绑定凭条闭环**、单包自愈收敛 Loop 与多题包分域并行 Workflows。
 
@@ -88,9 +88,15 @@ python3 workflows/qa_loopctl.py loop-step --state-dir /tmp/qa_loop --keep-prepar
 # 7. 多题包并发批处理质检看板
 python3 workflows/qa_loopctl.py batch /path/to/*.zip --out-dir /tmp/qa_batch --jobs 4
 
-# 8. 运行回归与未知领域泛化单测
+# 8. 运行回归与未知领域泛化单测（gate 层）
 python3 tests/test_gates_regression.py -v
+
+# 9. 运行验卷器单测（空白卷必拒 / 勤奋卷必过 / 凭条绑定 / advisory 与 N/A 防绕过）
+python3 -B tests/test_local_preqa_pack.py -v
 ```
+
+> [!NOTE]
+> `workflows/multi_pkg_qa_workflow.py` 使用 `run_workflow` 运行时的顶层 `await`，只能经 `run_workflow(ScriptPath=...)` 执行，请勿用 `python3 -m py_compile` 检查它；`gates/`、`scripts/`、`tests/` 与 `workflows/qa_loopctl.py` 可正常字节编译。
 
 在 Antigravity 中可直接调用多包分域并行工作流：
 
@@ -111,6 +117,13 @@ run_workflow(
 
 ## 版本演进
 
+- **`v4.5.1`**：验卷器加固与首套单测（修复 `v4.5.0` 评估中发现的 3 个真实缺陷 + 1 个澄清）：
+  - **关闭 `advisory` 降级漏洞**：此前 finding 的阻断权重被 `status == "fail"` 门控，模型只需把真实违规标为 `advisory` 即可把 `P0` 降为 `P1` 放行。现改为由规则决定——显式 `blocking: true` 不可被软状态降级；`advisory` 下只有显式 `severity: P1/P2` 才视为非阻断（[local_preqa_pack.py `_resolve_finding_blocking`](scripts/local_preqa_pack.py)）。
+  - **收紧 `not_applicable`**：N/A 必须给出引用包内事实的具体理由（裸 `不适用` / `N/A` 拒收），且声明 N/A 却附带 findings 视为自相矛盾直接拦截。
+  - **非阻断 finding 不再蒸发**：此前 `blocking: false` 的 finding 既不计阻断也不进 advisory，裁决仍为 `PASS` 且报告中消失；现计入 `WARN` 级 advisory 并保留在报告中。
+  - **新增 `tests/test_local_preqa_pack.py`（13 例）**：空白卷必拒（269 项问题）、泛化“通过”必拒、伪造行号必拒、未读全文必拒、勤奋填卷必过并产出可核验凭条、凭条对同包 `valid` / 对漂移包拒绝、`advisory` 降级两例、N/A 两例、非阻断 finding 保留。
+  - **真实包实证**：`2768-v33`（1290 文件）`prepare` 2s 内产出 41+4+6 检查项 + 93 核心文件 + 171/1152 官方观察；空白卷 `finalize` 拦截 269 项且 `verify-receipt` 拒绝；`--prev-bundle v31` 正确提取被替换字面量 `65536` 并在 6 个文件中找到 7 处残留待对账。
+  - **澄清（非缺陷）**：`workflows/multi_pkg_qa_workflow.py` 顶层 `await` 是 `run_workflow` 运行时明确支持的语法（见 run-workflow 技能「`await` works at the top level」），普通 `python3 -m py_compile` 报错属检查方式误报，文件本身可用；请勿对其做字节编译检查。
 - **`v4.5.0`**：新增 **强制底稿验卷闭环** `scripts/local_preqa_pack.py`——`prepare` 生成空白考卷（6 工程组 + 6 合同组 + 4 项 `0.5.6-current.2` 增量 + 6 项 `rev 727` 终检 + 41 核心项 + `key_files_coverage` 全文阅读登记 + 返修波及半径对账单 `blast_radius_ledger`）；`finalize` 由可信程序验卷（行号区间越界拦截、泛化摘要拦截、全文阅读区间覆盖校验、波及项零未决、L1 确定性 `P0` 不可被模型 `pass` 抹除），并编译与官方严格区分命名的 `<task>_local_preqa_<ver>_<ts>.zip`（`is_official_platform_report: false`）与哈希绑定 `local_preqa_gate_receipt.json`；`verify-receipt` 供 `autoresearch-loop` 上传前核验整包树 SHA-256 绑定。彻底杜绝模型仅凭自由文本“没问题”放行题包与隧道视野式返修。
 - **`v4.4.0`**：全面对齐官方 `0.5.6-current.2`、《返修指引 rev 727》实测沙箱矩阵与多份真实终检返修报告——新增 `gpu_types` 与正式 B/R `result.json` 实际 GPU 对齐检查（消除旧 `rev 689` 建议删 `gpu_types` 的反向冲突）、训练循环边界 `eval()`/RNG 消耗顺序同协议检查、离线 `--find-links` wheelhouse 缺包检查、原生 Harbor `[task].name` `<org>/<name>` 校验、H20 沙箱禁新挂 `/proc` (`bwrap --proc` / `mount -t proc`) 与两步 `unshare` 检查、共享内核 `RLIMIT_NPROC + 通用 UID + BLAS 线程` `EAGAIN (errno=11)` 分级检测，并修复 `qa_loopctl` 行号偏移误判回归。
 - **`v4.3.1`**：二次全量 39/39 校准——将已验证 `TP=8/FP=0` 的 `G3 PIPE` 升为 `static_056 P0`；Landlock 检测支持大小写不敏感符号常量并暴露含降级字段的 `rollout P1`；强化 L2 JSON 引号闭合规范。
