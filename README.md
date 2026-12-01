@@ -1,4 +1,4 @@
-# adversarial-engineering-qa (`v4.5.1` · 强制底稿验卷版)
+# adversarial-engineering-qa (`v4.5.2` · 强制底稿验卷版)
 
 面向未提交 AutoResearch / Harbor 论文评测题包的**交付前深度质检、强制底稿验卷与本地预检报告包 Skill**。以官方原装质检脚本为 `L0` 底座，外置五大通用确定性硬闸门（`L1`，严格拆分 `0.5.6-current.2` 静态验收与《返修指引 rev 727》/ 原生 Harbor `TaskConfig` /《ICM 兼容性说明》内场终检双轨），并内嵌映射官方工程六组 + 合同六组的 **L2 四模块闭环对抗精审协议**、**`local_preqa_pack.py` 出卷 → 填卷 → 程序验卷 → 哈希绑定凭条闭环**、单包自愈收敛 Loop 与多题包分域并行 Workflows。
 
@@ -117,6 +117,7 @@ run_workflow(
 
 ## 版本演进
 
+- **`v4.5.2`**：修复验卷器对 **0 字节核心文件** 的误判（真实包 0823 实测暴露）：此前 `expected_lines = max(1, _count_lines(fp))` 把空文件当成 1 行，`read_ranges` 填 `[]` 或 `[[1,1]]` 都被判「未覆盖全文」，凭条永远无法 `upload_ready`。现改为：`prepare` 对空文件写 `lines: 0`；`finalize` 对 0 行文件要求 `read_ranges == []`（填任何区间视为伪造阅读）。新增单测 `test_empty_file_read_ranges_must_be_empty_list`（`[]` 必过 / `[[1,1]]` 必拒）。14/14 通过。
 - **`v4.5.1`**：验卷器加固与首套单测（修复 `v4.5.0` 评估中发现的 3 个真实缺陷 + 1 个澄清）：
   - **关闭 `advisory` 降级漏洞**：此前 finding 的阻断权重被 `status == "fail"` 门控，模型只需把真实违规标为 `advisory` 即可把 `P0` 降为 `P1` 放行。现改为由规则决定——显式 `blocking: true` 不可被软状态降级；`advisory` 下只有显式 `severity: P1/P2` 才视为非阻断（[local_preqa_pack.py `_resolve_finding_blocking`](scripts/local_preqa_pack.py)）。
   - **收紧 `not_applicable`**：N/A 必须给出引用包内事实的具体理由（裸 `不适用` / `N/A` 拒收），且声明 N/A 却附带 findings 视为自相矛盾直接拦截。

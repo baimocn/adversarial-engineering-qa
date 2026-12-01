@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Adversarial Pre-QA Worksheet, Validator & Distinctly-Named ZIP Report Compiler (`local_preqa_pack.py`, v4.5.1).
+"""Local Adversarial Pre-QA Worksheet, Validator & Distinctly-Named ZIP Report Compiler (`local_preqa_pack.py`, v4.5.2).
 
 Why this exists
 ---------------
@@ -73,7 +73,7 @@ import engineering_review as official_eng  # type: ignore  # noqa: E402
 import task_fingerprint as official_tf  # type: ignore  # noqa: E402
 
 REPORT_KIND = "LOCAL_ADVERSARIAL_PREQA"
-ENGINE_VERSION = "local-preqa-v4.5.1"
+ENGINE_VERSION = "local-preqa-v4.5.2"
 
 CORE_SECTIONS = ("core", "format", "current_standard")
 
@@ -537,7 +537,7 @@ def prepare_preqa(
                         {
                             "path": rel,
                             "sha256": sha,
-                            "lines": max(1, lines),
+                            "lines": lines,
                             "disposition": "unreviewed",
                             "read_ranges": [],
                         }
@@ -1102,12 +1102,19 @@ def finalize_preqa(
                 fp.read_text(encoding="utf-8")
             except UnicodeDecodeError:
                 continue
-            expected_lines = max(1, _count_lines(fp))
+            expected_lines = _count_lines(fp)  # 0 for an empty file: nothing to read, ranges must be []
             supplied_f = cov_by_path.get(rel)
             if not supplied_f or supplied_f.get("sha256") != sha or supplied_f.get("disposition") != "read":
                 inspection_issues.append({"section": "key_files_coverage", "reason": f"核心文件未完成完整阅读登记: `{rel}`"})
                 continue
             ranges = supplied_f.get("read_ranges") or []
+            if expected_lines == 0:
+                # A 0-byte file has no line 1; the only honest registration is `[]`.
+                if ranges:
+                    inspection_issues.append(
+                        {"section": "key_files_coverage", "reason": f"空文件 `{rel}` 的 read_ranges 应为空数组（实际 {ranges}）"}
+                    )
+                continue
             end_covered = 0
             try:
                 intervals = sorted((int(a), int(b)) for a, b in ranges)

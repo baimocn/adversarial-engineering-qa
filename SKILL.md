@@ -1,9 +1,9 @@
 ---
 name: adversarial-engineering-qa
-description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检、强制底稿验卷与区分命名本地预检 zip 报告生成 Skill（v4.5.1）。以官方质检底座与五大外置双轨硬闸门（0.5.6-current.2 静态 + rev 727 动态终检）为基础，强制模型通过 `local_preqa_pack.py` 完成 6 工程组 + 6 合同组 + 41 核心检查项 + 返修波及半径对账单的正向证据填空与程序验卷，输出与官方严格区分命名的 `<task>_local_preqa_<ver>_<ts>.zip` 报告包与上传准入凭条。
+description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检、强制底稿验卷与区分命名本地预检 zip 报告生成 Skill（v4.5.2）。以官方质检底座与五大外置双轨硬闸门（0.5.6-current.2 静态 + rev 727 动态终检）为基础，强制模型通过 `local_preqa_pack.py` 完成 6 工程组 + 6 合同组 + 41 核心检查项 + 返修波及半径对账单的正向证据填空与程序验卷，输出与官方严格区分命名的 `<task>_local_preqa_<ver>_<ts>.zip` 报告包与上传准入凭条。
 ---
 
-# AutoResearch 交付前深度质检、强制底稿验卷与本地预检报告包（v4.5.1）
+# AutoResearch 交付前深度质检、强制底稿验卷与本地预检报告包（v4.5.2）
 
 本 Skill 专用于**题包提交至平台前的全量攻防自检、强制正向底稿验卷与本地预检 `.zip` 报告生成**（已提交题包的飞书盯盘告警与四步返修重传协同使用 `autoresearch-loop`，并在上传前强制核验本 Skill 产出的 `local_preqa_gate_receipt.json` 哈希绑定凭条）。
 

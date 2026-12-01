@@ -247,6 +247,39 @@ class TestPreqaValidator(unittest.TestCase):
         self.assertEqual(res["overall_decision"], "PASS")
         self.assertEqual(res["inspection_issue_count"], 0)
 
+    def test_empty_file_read_ranges_must_be_empty_list(self):
+        """v4.5.2: a 0-byte key file has no line 1; `[]` is the only honest answer."""
+        import shutil
+        root2 = self.base / "cand_empty"
+        shutil.copytree(self.root, root2)
+        (root2 / "workspace" / "harbor_task" / "solution" / "empty_pkg").mkdir()
+        (root2 / "workspace" / "harbor_task" / "solution" / "empty_pkg" / "__init__.py").write_bytes(b"")
+        prep_dir = self.base / "prep_empty"; lpp.prepare_preqa(root2, prep_dir)
+        ws = json.loads((prep_dir / "preqa_worksheet.json").read_text(encoding="utf-8"))
+        saved = ws_holder["key_files_coverage"]
+        ws_holder["key_files_coverage"] = ws["key_files_coverage"]  # _diligent reads the holder
+        lines_by = {f["path"]: f["lines"] for f in ws["key_files_coverage"]["files"]}
+        try:
+            ws.update(_diligent(root2))
+        finally:
+            ws_holder["key_files_coverage"] = saved
+        target = "workspace/harbor_task/solution/empty_pkg/__init__.py"
+        self.assertIn(target, {f["path"] for f in ws["key_files_coverage"]["files"]})
+        self.assertEqual(lines_by[target], 0)
+        ws["key_files_coverage"]["content_read_complete"] = True
+        for f in ws["key_files_coverage"]["files"]:
+            f["disposition"] = "read"
+            f["read_ranges"] = [] if lines_by[f["path"]] == 0 else [[1, lines_by[f["path"]]]]
+        wspath = self.base / "empty_ok.json"; wspath.write_text(json.dumps(ws, ensure_ascii=False), encoding="utf-8")
+        res = lpp.finalize_preqa(root2, wspath, self.base / "out_empty_ok")
+        self.assertTrue(res["upload_ready"], res)
+        for f in ws["key_files_coverage"]["files"]:
+            if f["path"] == target: f["read_ranges"] = [[1, 1]]
+        wspath = self.base / "empty_bad.json"; wspath.write_text(json.dumps(ws, ensure_ascii=False), encoding="utf-8")
+        res = lpp.finalize_preqa(root2, wspath, self.base / "out_empty_bad")
+        self.assertFalse(res["upload_ready"])
+        self.assertGreaterEqual(res["inspection_issue_count"], 1)
+
     def test_receipt_verifies_same_bundle_and_rejects_drift(self):
         res = self._finalize(lambda ws: None, "good2")
         zp = Path(res["preqa_zip_path"])
