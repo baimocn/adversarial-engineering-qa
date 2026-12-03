@@ -1,4 +1,4 @@
-# adversarial-engineering-qa (`v4.6.1` · 强制底稿验卷与泛化硬闸门版)
+# adversarial-engineering-qa (`v4.6.2` · 披露源规则与强审门版)
 
 面向未提交 AutoResearch / Harbor 论文评测题包的**交付前深度质检、强制底稿验卷与本地预检报告包 Skill**。以官方原装质检脚本为 `L0` 底座，外置五大通用硬闸门（`L1`，严格拆分 `0.5.6-current.2` 静态验收与《返修指引 rev 819》/ 原生 Harbor `TaskConfig` /《ICM 兼容性说明》内场终检双轨，并坚持 **「100% 确定性通用不变量判 P0，跨题启发式正则降级 P1 交由 L2 语义核实，零题包目录硬编码」**），内嵌映射官方工程六组 + 合同六组的 **L2 四模块闭环对抗精审协议**、**`local_preqa_pack.py` 出卷 → 填卷 → 程序验卷 → 哈希绑定凭条闭环**、单包自愈收敛 Loop 与多题包分域并行 Workflows。
 
@@ -117,6 +117,11 @@ run_workflow(
 
 ## 版本演进
 
+- **`v4.6.2`**：针对「本地预检 `upload_ready=true` 但官方 `0.5.6-current.2` 判 FAIL」的两类实战漏检补充**确定性**防线（0823-v56 的跨成员等视图数、2001-v65 的公开 Dev 配置透传）：
+  - **披露源规则（Disclosure-Source Rule，`P0` 硬阻断）**：官方 `QA11·task_contract` 只认 `instruction.md` 的明文复述，**`V_public`（`environment/public_eval/`、`environment/starter/`）不得作为「已披露」的替代依据**。`local_preqa_pack.py finalize` 新增 `_check_unconditional_disclosure()`：从 `contract_surface.json` 取 `scope == "unconditional"` 的**聚合型**拒收分支（跨成员等视图数、成员数上限、检查点总大小等），要求 `instruction.md` 在同一段（±160 字符窗口）内出现对应结构名词与量化口径，否则直接产 `P0` 阻断。逐项格式校验（`isinstance`/`is_symlink`/路径非空等）被刻意排除，避免淹没真实问题。
+  - **公开 Dev 窄于正式 Verifier（`P0` 硬阻断）**：新增 `_check_public_dev_verifier_disclosure()`，AST 比对 `environment/**/evaluate*.py` 与 `tests/*.py` 的 `SimpleNamespace(...)` 构造，正式侧用 `**dict` 透传自定义超参或注入 `seq_len` 等协议键而公开 Dev 遗漏时，直接产 `P0` 阻断（此前 v4.6.1 仅作 `P1` 预警，不足以阻止上传）。
+  - **强审门（Strong-Review Gate）**：当预检出现 `static_056 / task_contract` 的**契约披露类** `P1`（证据涉及 `submission_contract`/`evaluate*`/`trusted_hash`/`grader`/`sandbox_readout`/`public_eval`/`starter`，或理由含「未披露/未公开/隐藏门槛」）时，`upload_ready` 必须等待 `worksheet.strong_review` 登记**第二位更强模型**的 `reviewer` 与逐项 `reviewed_findings`，否则保持 `false` 并在凭条写明 `strong_review_gate: blocked` 与原因。纯拼写/样式类 `P1` 不触发。
+  - **回归证据**：28 → **33** 单测（新增 5 项：未披露结构门阻断/已披露放行/公开 Dev 窄化阻断/强审门签核/拼写项不触发）；四份线上终版包（0340-v42、0823-v57、2001-v66、2768-v34）实测**0 误报**；对 0823-v57 人为抹除题面 `views` 披露后**可稳定检出 7 条 P0 阻断**（含原始 689 行分支）。
 - **`v4.6.1`**：沉淀实战双端漂移与相邻条款语义遮蔽两类跨题通用盲区（严格遵循「启发式判 `P1`、零题目硬编码」）：
   - **公开 Dev ↔ 正式 Verifier 配置透传与共享契约同构检测（`G5_replica_sync` `P1` + `C056-DEV-PARITY` 必答卷项）**：AST 解析 `environment/**/evaluate*.py` 与 `tests/*.py` 的候选模型配置 `SimpleNamespace(...)` 构造，当正式侧使用 `**dict` 动态透传自定义超参或锁定注入协议键（如 `seq_len`）而公开 Dev 侧遗漏时触发 `P1` 预警；同时自动比对 `environment/public_eval/*.py` 与 `tests/*.py` 同名契约模块的顶层限额常量漂移。
   - **候选硬门拒绝分支提取补全与作用域标注（`G2_contract_surface` + `C056-SCOPE-DISCLOSURE` 必答卷项）**：补齐 `CandidateError` / `FORMAT_ERROR` / `READOUT_ERROR` / `ContractViolation` 等硬门分支提取，并通过父节点链自动标注 `scope: "unconditional"` vs `"conditional (...)"`；同步升级 `M2_contract_and_dev` 审查协议，严禁拿可选子模式张量形状（如 `custom` `[M, V, ...]`）或算术预算乘积脑补替代全局默认模式下的明文契约披露。

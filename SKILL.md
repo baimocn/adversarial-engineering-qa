@@ -1,9 +1,9 @@
 ---
 name: adversarial-engineering-qa
-description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检、强制底稿验卷与区分命名本地预检 zip 报告生成 Skill（v4.6.1）。以官方质检底座与五大外置双轨硬闸门（0.5.6-current.2 静态 + rev 819 动态终检，严格区分泛化确定性 P0 与启发式 P1 预警）为基础，强制模型通过 `local_preqa_pack.py` 完成 6 工程组 + 6 合同组 + 41 核心检查项 + 返修波及半径对账单的正向证据填空与程序验卷，输出与官方严格区分命名的 `<task>_local_preqa_<ver>_<ts>.zip` 报告包与上传准入凭条。
+description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检、强制底稿验卷与区分命名本地预检 zip 报告生成 Skill（v4.6.2）。以官方质检底座与五大外置双轨硬闸门（0.5.6-current.2 静态 + rev 819 动态终检，严格区分泛化确定性 P0 与启发式 P1 预警）为基础，强制模型通过 `local_preqa_pack.py` 完成 6 工程组 + 6 合同组 + 41 核心检查项 + 返修波及半径对账单的正向证据填空与程序验卷，输出与官方严格区分命名的 `<task>_local_preqa_<ver>_<ts>.zip` 报告包与上传准入凭条。
 ---
 
-# AutoResearch 交付前深度质检、强制底稿验卷与本地预检报告包（v4.6.1）
+# AutoResearch 交付前深度质检、强制底稿验卷与本地预检报告包（v4.6.2）
 
 本 Skill 专用于**题包提交至平台前的全量攻防自检、强制正向底稿验卷与本地预检 `.zip` 报告生成**（已提交题包的飞书盯盘告警与四步返修重传协同使用 `autoresearch-loop`，并在上传前强制核验本 Skill 产出的 `local_preqa_gate_receipt.json` 哈希绑定凭条）。
 
@@ -61,7 +61,9 @@ description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检�
    ```
    - 验卷器对任何 `unreviewed` 漏项、泛化敷衍摘要、越界或不存在的 `path:line` 引用、`blast_radius` 未决项及 L1 `P0` 硬阻断项执行**零容忍拦截**；
    - **软状态不可降级硬违规**：finding 的阻断权重由规则而非模型自述决定——显式 `blocking: true` 不会被 `status: advisory` 降为 `P1`；`not_applicable` 必须给出引用包内事实的具体理由且不得附带 findings；`blocking: false` 的 finding 以 `WARN` 级 advisory 保留，不会从报告中消失；
-   - 仅当 `upload_ready == true`（`inspection_complete == true` 且双轨 `blocking == 0`）时，产出的 `<task>_local_preqa_<ver>_<ts>.zip` 内的 `local_preqa_gate_receipt.json` 才可解锁下游 `publish_submission.py --user-authorized` 上传！
+   - **`v4.6.2` 披露源规则（Disclosure-Source Rule，`P0` 阻断，程序化不可绕过）**：官方 `QA11·task_contract` 只认 **`instruction.md` 的明文复述**；`V_public`（`environment/public_eval/`、`environment/starter/` 等候选可见代码）**绝不作为「已披露」的替代依据**。`finalize` 会自动扫描 `contract_surface.json` 中 `scope == "unconditional"` 的**聚合型**拒收分支（跨成员等视图数、成员数上限、检查点总大小），若 `instruction.md` 在同一段（±160 字符窗口）内没有对应的结构名词 + 量化口径，直接产 `P0` 阻断；同时 AST 比对公开 Dev `evaluate*.py` 与正式 `tests/*.py` 的配置透传，公开侧窄于正式侧也直接 `P0` 阻断。实测锚点：0823-v56 `submission_contract.py:689` 等视图数、2001-v65 `starter/evaluate.py:87-91` `seq_len` 透传；
+   - **`v4.6.2` 强审门（Strong-Review Gate）**：当预检出现 `static_056 / task_contract` 的**契约披露类** `P1`，`upload_ready` 必须等待 `worksheet.strong_review` 登记**第二位更强模型**的 `reviewer`（不得与 `filler_model` 相同）与逐项 `reviewed_findings`；未登记则保持 `false`，凭条写明 `strong_review_gate: blocked` 及原因。弱模型填卷必须把此类项交给强模型复核，不能自行降级放行；
+   - 仅当 `upload_ready == true`（`inspection_complete == true`、双轨 `blocking == 0`、且强审门已满足）时，产出的 `<task>_local_preqa_<ver>_<ts>.zip` 内的 `local_preqa_gate_receipt.json` 才可解锁下游 `publish_submission.py --user-authorized` 上传！
 
 ---
 

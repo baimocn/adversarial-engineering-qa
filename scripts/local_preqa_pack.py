@@ -73,7 +73,7 @@ import engineering_review as official_eng  # type: ignore  # noqa: E402
 import task_fingerprint as official_tf  # type: ignore  # noqa: E402
 
 REPORT_KIND = "LOCAL_ADVERSARIAL_PREQA"
-ENGINE_VERSION = "local-preqa-v4.6.1"
+ENGINE_VERSION = "local-preqa-v4.6.2"
 
 CORE_SECTIONS = ("core", "format", "current_standard")
 
@@ -516,6 +516,369 @@ def _load_supplement_check_map() -> list[dict[str, Any]]:
     return rows
 
 
+# --- v4.6.2 Disclosure-Source Rule: programmatic `instruction.md` disclosure check -----
+#
+# Official `0.5.6-current.2` QA11 only accepts disclosure written in `instruction.md`.
+# A constraint that lives solely in candidate-visible code (`environment/public_eval/`,
+# `environment/starter/`) is NOT disclosed -- two real cases were downgraded to P1 and
+# rejected by the platform (0823-v56 `submission_contract.py:689`, 2001-v65
+# `starter/evaluate.py:87-91`).  This check is deterministic: for every unconditional
+# rejection branch in `tests/`, require at least one distinctive token pair from the
+# branch (constant name / literal / message keyword) to appear in `instruction.md`.
+# When it cannot find any such token the branch is surfaced for mandatory manual review
+# (never auto-passed), so the model cannot talk its way past an obvious omission.
+
+# Tokens too generic to prove disclosure; must never count as evidence.
+_DISCLOSURE_STOPWORDS = frozenset(
+    {
+        "format_error", "candidate_error", "contracterror", "contractviolation", "readout_error",
+        "architecture_error", "provenance_error", "quality_gate", "if", "not", "isinstance",
+        "value", "none", "true", "false", "error", "raise", "self", "len", "str", "int", "float",
+        "dict", "list", "object", "type", "return", "and", "or", "in", "for", "def", "class",
+        "the", "a", "an", "of", "to", "must", "be", "allowed", "invalid", "unsupported",
+        "submission", "candidate", "model", "member", "members", "file", "files", "path", "paths",
+    }
+)
+
+# Message keywords that indicate a *hard rejection* rather than an internal check.
+_DISCLOSURE_HARD_REJECT_HINTS = (
+    "candidateerror", "formaterror", "format_error", "contractviolation", "contract_error",
+    "readout_error", "architecture_error", "provenance_error", "quality_gate", "label_leak",
+    "-10", "write_candidate_violation", "hardgate", "gatefail",
+)
+
+
+def _extract_disclosure_tokens(branch: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return [(token, rationale)] of distinctive, disclosure-proving tokens in one branch.
+
+    A token counts only when it is a concrete identifier, a numeric literal, or a quoted
+    phrase from the rejection message -- generic Python/boilerplate words are dropped.
+    """
+    raw = " ".join(str(branch.get(k) or "") for k in ("condition", "excerpt", "file"))
+    tokens: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(tok: str, why: str) -> None:
+        low = tok.lower()
+        if len(low) < 4 or low in _DISCLOSURE_STOPWORDS or low in seen:
+            return
+        if not re.search(r"[a-z_]", low):
+            return
+        seen.add(low)
+        tokens.append((tok, why))
+
+    # 1) ALL_CAPS / snake_case constants (MAX_VIEWS, MAX_SUBMISSION_ENTRIES, ...)
+    for m in re.finditer(r"\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b", raw):
+        _add(m.group(1), "constant")
+    # 2) Numeric literals with a unit (MiB/GiB/bytes) or large plain integers.
+    for m in re.finditer(r"\b(\d+(?:\.\d+)?)\s*(MiB|GiB|KiB|MB|GB|KB|bytes?)\b", raw, re.IGNORECASE):
+        _add(m.group(0), "sized-literal")
+    # 3) Quoted message fragments from CandidateError(...) -- keep the longest word run.
+    for m in re.finditer(r"[\"']([^\"'\n]{12,120})[\"']", raw):
+        for w in re.findall(r"[A-Za-z][A-Za-z0-9_]{5,}", m.group(1)):
+            _add(w, "message")
+    # 4) Known contract nouns that are specific enough to prove disclosure.
+    for kw in (
+        "views", "view", "readout", "checkpoint", "state_dict", "provenance", "inference",
+        "manifest", "dtype", "int64", "prediction", "symlink", "submission", "train_log",
+        "run_id", "schema_version", "weights", "pool", "hflip", "vflip",
+    ):
+        if re.search(rf"\b{kw}\b", raw, re.IGNORECASE):
+            _add(kw, "contract-noun")
+    return tokens
+
+
+def _instruction_text_of(bundle_root: Path) -> tuple[str, str]:
+    """Locate `instruction.md` under the bundle's task root. Returns (rel_path, text)."""
+    candidates = sorted(bundle_root.rglob("instruction.md"))
+    # Prefer the one inside `workspace/harbor_task/` when several exist.
+    for c in candidates:
+        if "harbor_task" in c.parts:
+            try:
+                return str(c.relative_to(bundle_root)), c.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+    if candidates:
+        c = candidates[0]
+        try:
+            return str(c.relative_to(bundle_root)), c.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            pass
+    return "", ""
+
+
+def _check_unconditional_disclosure(cand_root: Path, contract_surface: dict[str, Any]) -> list[dict[str, Any]]:
+    """Programmatic Disclosure-Source Rule check (v4.6.2, high-precision only).
+
+    Only *structural cross-item* hard gates are checked here -- the exact class that
+    broke 0823-v56: a gate computed ACROSS members/models (e.g. "all members must
+    declare the same number of views", "members x views <= N", "checkpoint total
+    size <= N").  Pure per-item format validation (`isinstance`, `is_symlink`,
+    "path must be non-empty") is deliberately excluded: it is standard contract
+    boilerplate that every task must disclose somewhere, and flagging all of it
+    would bury the real findings.
+
+    For each such branch, `instruction.md` must contain a *local* co-occurrence
+    (within the same sentence / a small character window) of a structural noun
+    (`views` / `members` / `checkpoint` / `readout`) AND the corresponding
+    quantification word (`same` / `equal` / `identical` / `at most` / `<=` / `<= N`).
+    Document-wide co-occurrence is NOT enough -- a task can mention the word `views`
+    somewhere unrelated while never stating the cross-member equality rule.
+    `V_public` is NOT consulted.
+    """
+    inst_rel, inst_text = _instruction_text_of(cand_root)
+    if not inst_text:
+        return []
+    inst_low = inst_text.lower()
+    findings: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    # Structural nouns whose disclosure we demand, paired with their Chinese/English
+    # quantification vocabulary.  `window` is the max distance (characters) allowed
+    # between a noun hit and a quantification hit for them to count as one statement.
+    structural_groups: tuple[tuple[tuple[str, ...], tuple[str, ...], str, int], ...] = (
+        (("views", "view"), ("same", "equal", "identical", "一致", "相同", "相等"), "跨成员等视图数", 160),
+        (("members", "member"), ("at most", "≤", "<=", "不超过", "至多", "最多"), "成员数上限", 160),
+        (("checkpoint", "ckpt"), ("1 gib", "1gib", "gib", "总大小", "合计", "combined"), "检查点总大小上限", 160),
+    )
+
+    def _has_local_statement(nouns: tuple[str, ...], quants: tuple[str, ...], window: int) -> bool:
+        """True when a noun and a quantifier co-occur within `window` chars in the text."""
+        for noun in nouns:
+            start = 0
+            while True:
+                idx = inst_low.find(noun, start)
+                if idx < 0:
+                    break
+                lo = max(0, idx - window)
+                hi = min(len(inst_low), idx + len(noun) + window)
+                segment = inst_low[lo:hi]
+                if any(q in segment for q in quants):
+                    return True
+                start = idx + len(noun)
+        return False
+
+    for branch in contract_surface.get("verifier_rejection_branches") or []:
+        if str(branch.get("scope")) != "unconditional":
+            continue
+        excerpt = str(branch.get("excerpt") or "")
+        cond = str(branch.get("condition") or "")
+        blob = f"{cond} {excerpt}".lower()
+        if not any(h in blob for h in _DISCLOSURE_HARD_REJECT_HINTS):
+            continue
+        # Cross-item signature: must reference a collection-size / aggregate comparison.
+        cross_item = bool(
+            re.search(r"len\s*\(\s*(?:view_counts|members|models|views|readout|manifest)", blob)
+            or re.search(r"\b(?:len|count|total)\w*\s*[><=]", blob)
+            or re.search(r"set\s*\([^)]*\)\s*[-&|]", blob)
+        )
+        if not cross_item:
+            continue
+        matched_group: tuple[tuple[str, ...], tuple[str, ...], str, int] | None = None
+        for nouns, quants, label, window in structural_groups:
+            if any(n in blob for n in nouns):
+                matched_group = (nouns, quants, label, window)
+                break
+        if matched_group is None:
+            continue
+        nouns, quants, label, window = matched_group
+        if _has_local_statement(nouns, quants, window):
+            continue
+        sig = f"{branch.get('file')}::{cond}::{label}"
+        if sig in seen:
+            continue
+        seen.add(sig)
+        findings.append(
+            {
+                "track": "static_056",
+                "check_id": "QA11",
+                "rule": "task_contract",
+                "blocking": True,
+                "severity": "P0",
+                "responsibility": "author",
+                "reason": (
+                    f"[题面未披露跨成员结构硬门（{label}）] `{branch.get('file')}:{branch.get('line')}` "
+                    f"存在 `scope=unconditional` 的聚合型候选拒收分支（`{cond[:140]}`），"
+                    "但 `instruction.md` 未同时出现对应的结构名词与量化口径。"
+                    "官方 `0.5.6-current.2` QA11 只认 `instruction.md` 的明文复述"
+                    "（真实案例：0823-v56 `submission_contract.py:689` 跨成员等视图数）。"
+                ),
+                "remediation": (
+                    "在 `instruction.md` 的默认/普通模式段落明确写出该跨成员约束（等视图数/成员上限/总量上限），"
+                    "说明计量口径与触发后果；保持评分逻辑、B/U 与预算不变。"
+                ),
+                "evidence": [f"{branch.get('file')}:{branch.get('line')}", f"{inst_rel}:1"],
+            }
+        )
+    return findings
+
+
+def _check_public_dev_verifier_disclosure(cand_root: Path) -> list[dict[str, Any]]:
+    """Programmatic check for the 2001-v65 class: public Dev `evaluate*.py` drops config keys.
+
+    Compares `environment/**/evaluate*.py` `SimpleNamespace(...)` construction against
+    `tests/*.py` model-config injection, and reports a blocking finding when the public
+    Dev entry is provably narrower than the formal Verifier.
+    """
+    env_dir = None
+    for p in cand_root.rglob("environment"):
+        if p.is_dir() and (p / "starter").is_dir():
+            env_dir = p
+            break
+    if env_dir is None:
+        return []
+    tests_dir = env_dir.parent / "tests"
+    if not tests_dir.is_dir():
+        return []
+    findings: list[dict[str, Any]] = []
+    try:
+        sys.path.insert(0, str(GATES_DIR))
+        import gate_replica_sync as _grs  # type: ignore
+    except Exception:
+        return []
+
+    ver_specs: list[tuple[str, dict[str, Any]]] = []
+    for tp in sorted(tests_dir.glob("*.py")):
+        try:
+            txt = tp.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        spec = _grs._extract_model_cfg_namespace_spec(txt)
+        if spec:
+            ver_specs.append((str(tp.relative_to(cand_root)), spec))
+    if not ver_specs:
+        return []
+    ver_rel, ver_spec = ver_specs[0]
+    ver_keys = set(ver_spec.get("keys") or ())
+    ver_unpack = bool(ver_spec.get("has_kwargs_unpack"))
+
+    for dp in sorted(env_dir.rglob("evaluate*.py")):
+        try:
+            dtxt = dp.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        dspec = _grs._extract_model_cfg_namespace_spec(dtxt)
+        if not dspec:
+            continue
+        dev_keys = set(dspec.get("keys") or ())
+        dev_unpack = bool(dspec.get("has_kwargs_unpack"))
+        missing = sorted(ver_keys - dev_keys)
+        if not missing and not (ver_unpack and not dev_unpack):
+            continue
+        dev_rel = str(dp.relative_to(cand_root))
+        findings.append(
+            {
+                "track": "static_056",
+                "check_id": "QA11",
+                "rule": "public_dev",
+                "blocking": True,
+                "severity": "P0",
+                "responsibility": "author",
+                "reason": (
+                    f"公开 Dev 评分入口 `{dev_rel}:{dspec.get('line')}` 构造 `model_cfg` 时"
+                    + (f"缺少正式 Verifier `{ver_rel}:{ver_spec.get('line')}` 注入的键 `{missing}`" if missing else "")
+                    + ("；且未使用 `**dict` 透传候选 JSON 自定义超参" if (ver_unpack and not dev_unpack) else "")
+                    + "。题面允许的合法自定义提交会在公开 Dev 触发 `AttributeError`/形状失配，"
+                    "属 `QA11 public_dev` 阻断项（真实案例：2001-v65 `environment/starter/evaluate.py:87-91`）。"
+                ),
+                "remediation": (
+                    f"将 `{dev_rel}` 的候选配置构造对齐 `{ver_rel}`：校验 JSON 为对象、保留默认键、"
+                    "透传非协议自定义字段与 dropout，并注入协议锁定键（如 `seq_len`）；"
+                    "若该文件属 `TRUSTED_HASHES` 冻结面，同步刷新对应 SHA-256。"
+                ),
+                "evidence": [f"{dev_rel}:{dspec.get('line')}", f"{ver_rel}:{ver_spec.get('line')}"],
+            }
+        )
+    return findings
+
+
+def _is_contract_disclosure_item(f: dict[str, Any]) -> bool:
+    """True when a finding/advisory is a *contract-disclosure* item worth a strong review.
+
+    v4.6.2 scope: only P1 (non-blocking) items on the `static_056` track whose rule is
+    `task_contract` AND that either (a) cite a contract-bearing artifact
+    (`submission_contract`, `evaluate*`, `trusted_hash`, `grader`, `sandbox_readout`,
+    `public_eval`, `starter`) in their evidence, or (b) describe an undisclosed/hidden
+    gate in their reason. Pure spelling/style suggestions are deliberately excluded so
+    the gate stays a *disclosure* gate, not a blanket second review of every P1.
+    """
+    if f.get("track") != "static_056" or f.get("rule") != "task_contract":
+        return False
+    if f.get("blocking", True) is not False:
+        return False
+    evidence = " ".join(str(e) for e in (f.get("evidence") or [])).lower()
+    reason = str(f.get("reason") or "").lower()
+    contract_files = (
+        "submission_contract", "evaluate", "trusted_hash", "grader",
+        "sandbox_readout", "public_eval", "starter",
+    )
+    if any(k in evidence for k in contract_files):
+        return True
+    disclosure_words = ("未披露", "未公开", "隐藏门槛", "未声明", "未明示", "未在题面", "undisclosed", "hidden gate")
+    return any(w in reason for w in disclosure_words)
+
+
+def _strong_review_gate_satisfied(
+    ws: dict[str, Any],
+    all_findings: list[dict[str, Any]],
+    advisories: list[dict[str, Any]],
+) -> bool:
+    """v4.6.2 Strong-Review Gate.
+
+    Contract-disclosure P1 items are the class where weak models historically under-rate
+    a hidden hard gate and let it through as WARN.  When such an item exists, a second
+    independent review by a *different, stronger* model must be recorded in
+    `worksheet["strong_review"]` with a reviewer identity and a per-item verdict.
+
+    The gate never demands a *specific* vendor: it requires (a) a non-empty reviewer
+    string different from `worksheet["filler_model"]` (when that is recorded), and
+    (b) an explicit `reviewed_findings` list covering every such item by index.
+    Missing/blank/incomplete records keep `upload_ready` false, with a machine-readable
+    reason returned to the caller through `_strong_review_gate_reason`.
+    """
+    contract_items = [
+        f for f in all_findings + advisories if _is_contract_disclosure_item(f)
+    ]
+    if not contract_items:
+        return True
+    sr = ws.get("strong_review")
+    if not isinstance(sr, dict):
+        return False
+    reviewer = str(sr.get("reviewer") or "").strip()
+    filler = str(ws.get("filler_model") or "").strip()
+    if not reviewer or (filler and reviewer.lower() == filler.lower()):
+        return False
+    reviewed = sr.get("reviewed_findings")
+    if not isinstance(reviewed, list):
+        return False
+    try:
+        covered = {int(x) for x in reviewed}
+    except (TypeError, ValueError):
+        return False
+    return covered >= set(range(len(contract_items)))
+
+
+def _strong_review_gate_reason(
+    ws: dict[str, Any],
+    all_findings: list[dict[str, Any]],
+    advisories: list[dict[str, Any]],
+) -> str | None:
+    """Human-readable reason when the strong-review gate blocks upload."""
+    contract_items = [
+        f for f in all_findings + advisories if _is_contract_disclosure_item(f)
+    ]
+    if not contract_items:
+        return None
+    if _strong_review_gate_satisfied(ws, all_findings, advisories):
+        return None
+    return (
+        f"存在 {len(contract_items)} 条 `static_056 / task_contract` 契约披露类 P1 项，"
+        "须由第二位（更强）模型独立复审并写入 `worksheet.strong_review = "
+        "{\"reviewer\": \"<模型名>\", \"reviewed_findings\": [0..N-1]}`；"
+        "当前未满足，`upload_ready` 保持 false。"
+    )
+
+
 def prepare_preqa(
     source: Path,
     out_dir: Path,
@@ -601,6 +964,12 @@ def prepare_preqa(
             "engine_version": ENGINE_VERSION,
             "is_official_platform_report": False,
             "prepared_at": datetime.now(timezone.utc).isoformat(),
+            "filler_model": "",
+            "strong_review": {
+                "reviewer": "",
+                "reviewed_findings": [],
+                "note": "当本次预检出现 static_056/task_contract 项时，必须由第二位更强模型独立复审全部此类项，并在此登记 reviewer 与逐项索引；否则 upload_ready 保持 false（v4.6.2 强审门）。",
+            },
             "bundle_identity": {
                 "task_id": tid,
                 "version_tag": ver,
@@ -1206,6 +1575,34 @@ def finalize_preqa(
             env={**dict(__import__("os").environ), "PYTHONDONTWRITEBYTECODE": "1"},
         )
         l1_rep = json.loads((l1_dir / "qa_gate_report.json").read_text(encoding="utf-8"))
+
+        # 7b. v4.6.2 Disclosure-Source Rule (programmatic, cannot be talked past by the model):
+        #     (a) unconditional rejection branches must be disclosed in `instruction.md` itself
+        #         (candidate-visible V_public does NOT count -- 0823-v56 class);
+        #     (b) public Dev `evaluate*.py` must not be narrower than the formal Verifier
+        #         (2001-v65 class).
+        contract_surface: dict[str, Any] = {}
+        cs_path = l1_dir / "contract_surface.json"
+        if cs_path.is_file():
+            try:
+                contract_surface = json.loads(cs_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                contract_surface = {}
+        disclosure_findings = _check_unconditional_disclosure(cand_root, contract_surface)
+        disclosure_findings.extend(_check_public_dev_verifier_disclosure(cand_root))
+        all_findings.extend(disclosure_findings)
+        disclosure_report = {
+            "rule": "Disclosure-Source Rule (v4.6.2)",
+            "instruction_only": True,
+            "v_public_never_counts_as_disclosure": True,
+            "unconditional_branches_checked": sum(
+                1
+                for b in (contract_surface.get("verifier_rejection_branches") or [])
+                if str(b.get("scope")) == "unconditional"
+            ),
+            "blocking_findings": len(disclosure_findings),
+        }
+
         for f in l1_rep.get("findings", []):
             trk = "rollout_rev727" if f.get("track") == "rollout_rev689" else "static_056"
             if f.get("severity") == "P0":
@@ -1326,6 +1723,7 @@ def finalize_preqa(
             "rollout_rev727_checks": r727_rows,
             "checks": compiled_checks,
             "blast_radius_ledger": br,
+            "disclosure_check": disclosure_report,
         }
 
         upload_ready = (
@@ -1333,7 +1731,9 @@ def finalize_preqa(
             and unreviewed_br == 0
             and s056_blocking == 0
             and r727_blocking == 0
+            and _strong_review_gate_satisfied(ws, all_findings, advisories)
         )
+        strong_review_reason = _strong_review_gate_reason(ws, all_findings, advisories)
         receipt_payload = {
             "receipt_version": 1,
             "report_kind": REPORT_KIND,
@@ -1351,6 +1751,9 @@ def finalize_preqa(
             "rollout_rev727_decision": rollout_rev727_decision,
             "static_056_blocking_count": s056_blocking,
             "rollout_rev727_blocking_count": r727_blocking,
+            "disclosure_blocking_count": len(disclosure_findings),
+            "strong_review_gate": "satisfied" if strong_review_reason is None else "blocked",
+            "strong_review_reason": strong_review_reason,
             "upload_ready": upload_ready,
             "preqa_zip_name": zip_out.name,
         }

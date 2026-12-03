@@ -410,6 +410,133 @@ class TestPreqaValidator(unittest.TestCase):
         self.assertFalse(res["upload_ready"])
         self.assertGreaterEqual(res["static_056_blocking_count"], 1)
 
+    # ---- v4.6.2: Disclosure-Source Rule (instruction.md only, V_public never counts) ----
+    def test_unconditional_structural_gate_not_in_instruction_is_blocking(self):
+        """A cross-member structural gate absent from instruction.md must be a P0 blocking finding."""
+        surface = {
+            "verifier_rejection_branches": [
+                {
+                    "file": "workspace/harbor_task/tests/submission_contract.py",
+                    "line": 689,
+                    "condition": "len(view_counts) != 1",
+                    "scope": "unconditional",
+                    "excerpt": (
+                        "if len(view_counts) != 1:\n"
+                        '    raise CandidateError("FORMAT_ERROR", "All members must declare the same number of views.")'
+                    ),
+                }
+            ]
+        }
+        findings = lpp._check_unconditional_disclosure(self.root, surface)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertTrue(findings[0]["blocking"])
+        self.assertEqual(findings[0]["severity"], "P0")
+        self.assertIn("未披露", findings[0]["reason"])
+
+    def test_unconditional_structural_gate_disclosed_in_instruction_passes(self):
+        """When instruction.md states the same-views rule locally, no finding is raised."""
+        inst = self.root / "workspace" / "harbor_task" / "instruction.md"
+        original = inst.read_text(encoding="utf-8")
+        try:
+            inst.write_text(
+                original
+                + "\nAcross every readout type, all members must declare the same number of views; "
+                "mixing different view counts is rejected.\n",
+                encoding="utf-8",
+            )
+            surface = {
+                "verifier_rejection_branches": [
+                    {
+                        "file": "workspace/harbor_task/tests/submission_contract.py",
+                        "line": 689,
+                        "condition": "len(view_counts) != 1",
+                        "scope": "unconditional",
+                        "excerpt": (
+                            "if len(view_counts) != 1:\n"
+                            '    raise CandidateError("FORMAT_ERROR", "All members must declare the same number of views.")'
+                        ),
+                    }
+                ]
+            }
+            findings = lpp._check_unconditional_disclosure(self.root, surface)
+            self.assertEqual(findings, [], findings)
+        finally:
+            inst.write_text(original, encoding="utf-8")
+
+    def test_public_dev_narrower_than_verifier_is_blocking(self):
+        """2001-v65 class: public Dev `evaluate.py` missing `seq_len` / `**dict` must block."""
+        starter = self.root / "workspace" / "harbor_task" / "environment" / "starter"
+        starter.mkdir(parents=True, exist_ok=True)
+        dev = starter / "evaluate.py"
+        original_dev = dev.read_text(encoding="utf-8") if dev.exists() else None
+        tests_dir = self.root / "workspace" / "harbor_task" / "tests"
+        grader = tests_dir / "grader.py"
+        original_grader = grader.read_text(encoding="utf-8") if grader.exists() else None
+        try:
+            dev.write_text(
+                "import json\nfrom types import SimpleNamespace\n"
+                "def main():\n"
+                "    dims = {'d_model': 64}\n"
+                "    dims.update(json.load(open('model_config.json')))\n"
+                "    model_cfg = SimpleNamespace(task_name='cls', d_model=dims['d_model'], dropout=0.1)\n",
+                encoding="utf-8",
+            )
+            grader.write_text(
+                "import json\nfrom types import SimpleNamespace\n"
+                "def score():\n"
+                "    dims = {'d_model': 64, 'dropout': 0.1}\n"
+                "    dims.update(json.load(open('model_config.json')))\n"
+                "    dims['seq_len'] = 256\n"
+                "    model_cfg = SimpleNamespace(**dims)\n",
+                encoding="utf-8",
+            )
+            findings = lpp._check_public_dev_verifier_disclosure(self.root)
+            self.assertGreaterEqual(len(findings), 1, findings)
+            self.assertTrue(findings[0]["blocking"])
+            self.assertIn("public_dev", findings[0]["rule"])
+        finally:
+            if original_dev is None:
+                dev.unlink(missing_ok=True)
+            else:
+                dev.write_text(original_dev, encoding="utf-8")
+            if original_grader is None:
+                grader.unlink(missing_ok=True)
+            else:
+                grader.write_text(original_grader, encoding="utf-8")
+
+    def test_strong_review_gate_requires_second_reviewer(self):
+        """v4.6.2: contract-disclosure P1 items keep upload_ready false until a 2nd reviewer signs."""
+        item = {
+            "track": "static_056",
+            "check_id": "QA11",
+            "rule": "task_contract",
+            "blocking": False,
+            "severity": "P1",
+            "reason": "题面未披露跨成员等视图数硬门，属 disclosure 类高风险项。",
+            "evidence": ["workspace/harbor_task/tests/submission_contract.py:689"],
+        }
+        ws = {"filler_model": "weak-model"}
+        self.assertFalse(lpp._strong_review_gate_satisfied(ws, [], [item]))
+        ws["strong_review"] = {"reviewer": "weak-model", "reviewed_findings": [0]}
+        self.assertFalse(lpp._strong_review_gate_satisfied(ws, [], [item]))  # same model rejected
+        ws["strong_review"] = {"reviewer": "strong-model", "reviewed_findings": [0]}
+        self.assertTrue(lpp._strong_review_gate_satisfied(ws, [], [item]))
+        ws["strong_review"] = {"reviewer": "strong-model", "reviewed_findings": []}
+        self.assertFalse(lpp._strong_review_gate_satisfied(ws, [], [item]))  # missing item rejected
+
+    def test_strong_review_gate_not_triggered_by_plain_spelling_note(self):
+        """A pure spelling/style P1 must NOT require a strong re-review."""
+        item = {
+            "track": "static_056",
+            "check_id": "QA11",
+            "rule": "task_contract",
+            "blocking": False,
+            "severity": "P1",
+            "reason": "instruction.md 中存在一处拼写笔误，属低风险卫生项。",
+            "evidence": ["workspace/harbor_task/instruction.md:1"],
+        }
+        self.assertTrue(lpp._strong_review_gate_satisfied({}, [], [item]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
