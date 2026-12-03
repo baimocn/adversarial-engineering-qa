@@ -13,11 +13,12 @@ description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检�
 
 ---
 
-## 核心架构铁律（v4.4 双轨解耦 · 对齐 `0.5.6-current.2` + `rev 727`）
+## 核心架构铁律（v4.6.2 双轨解耦 · 对齐 `0.5.6-current.2` + `rev 819`）
 
 1. **双轨分离裁决（杜绝标准混判与注意力噪音）**：
    - **轨道一 · `static_056`**：严格对齐官方 `0.5.6-current.2` `L0` + 3 项项目必需（`G01 / G03 / B-C03·B-C04`），按严重度一致输出 `PASS | WARN | FAIL`（有 `P0` 判 `FAIL`，仅 `P1` 判 `WARN`，仅 `P2`/0 项判 `PASS`）；
-   - **轨道二 · `rollout_rev689`**：严格对齐《返修指引 rev 727》、原生 Harbor `TaskConfig` 与《ICM 兼容性说明》的内场构建/沙箱运行兼容检查（`[task].name` `<org>/<name>`、H20 禁新挂 `/proc`、两步 `unshare`、共享内核 `RLIMIT_NPROC + 通用 UID + BLAS 单线程` `EAGAIN`、Landlock `ENOSYS`、`CUDA != 12.2`、`gpus=0` 锁核、题面 `3σ`、多键 `reward.json`、`B-P02`、BuildKit secret、Compose 等），独立报告、不污染 `static_056` 主判。
+   - **轨道二 · `rollout_rev689`**：严格对齐《返修指引 rev 819》、原生 Harbor `TaskConfig` 与《ICM 兼容性说明》的内场构建/沙箱运行兼容检查（`[task].name` `<org>/<name>`、H20 禁新挂 `/proc`、两步 `unshare`、共享内核 `RLIMIT_NPROC + 通用 UID + BLAS 单线程` `EAGAIN`、Landlock `ENOSYS`、`CUDA != 12.2`、`gpus=0` 锁核、题面 `3σ`、多键 `reward.json`、`B-P02`、BuildKit secret、Compose 等），独立报告、不污染 `static_056` 主判。
+   > 注：轨道内部代号沿用 `rollout_rev689`（历史简称，代码中 `gate_rollout_rev689.py` 与 `ROLLOUT_REV727_SPECS` 亦同），其**现行规范版本为 rev 819**。
 2. **官方底座内层实态对接（L0）**：零篡改内嵌并调起官方 `vendor/official/unified_qa_v0.5.0/scripts/audit_current.py --prepare-only`、`audit_format_repair.inventory`（真实透传 `scan_issues` 与 `l0_facts`）及 `package_precheck_v1.2.1/check_package.py`（自动过滤已废止的旧 `3.10` 字段并重新统计 `precheck_active_counts`）。
 3. **五大通用确定性外置硬闸门（L1，零题型硬编码）**：
    - `G1_056_delta`：正式脚本双写 reward 禁令、同目录双 reward 检查（`1e-4` 浮点容差并区分显式归档目录）、历史豁免声明预警、`QA21` `provenance.json`、**`0.5.6-current.2` `gpu_types` 与正式 B/R `result.json` 实际运行 GPU 对齐检查**、`B-P15` requirements/constraints 冲突与未钉版 (`==`) 检查、**`B-P07` 离线 `--find-links` wheelhouse 缺失钉版包检查**、浮动在线 `apt` 与稀疏直接依赖缺传递锁预警、`B-P14` 离线 `debs/Packages` 对账、`B-C03`/`B-C04` 官方包源与 `bnpm`、Git LFS 空壳指针、数据资产占位符无实体预警、明文密钥扫描；
@@ -49,8 +50,9 @@ description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检�
 2. **Step 2 · 模型逐项阅读并填满 `preqa_worksheet.json`（禁止漏项或泛化“通过”）**：
    - 先阅读 `references/adversarial-prompts.md` 与 `/tmp/preqa_work/preqa_observations.json`；
    - 完整阅读 `key_files_coverage.files` 列出的全部核心代码、配置与说明文档，登记真实 `read_ranges: [[1, lines]]` 并将 `content_read_complete` 置为 `true`；
-   - 逐组填满 **6 大工程组**（含 `score_paths` 四分支）、**6 大交付合同组**（含 20 个子项与协议字段）、**4 项 `0.5.6-current.2` 增量点**、**6 项 `rev 727` 动态终检防线**及 **41 项核心检查点（`G/H/QA/T/F/CS`）**——哪怕判定为 `pass`，也必须写出针对本题的具体核验事实与精确到 `path:start-end` 的真实证据引用；
+   - 逐组填满 **6 大工程组**（含 `score_paths` 四分支）、**6 大交付合同组**（含 20 个子项与协议字段）、**6 项 `0.5.6-current.2` 增量点**（`C056-GPU` / `C056-EVAL-RNG` / `C056-LINEAGE` / `C056-FINGERPRINT` / `C056-DEV-PARITY` / `C056-SCOPE-DISCLOSURE`）、**6 项 `rev 819` 动态终检防线**及 **41 项核心检查点（`G/H/QA/T/F/CS`）**——哪怕判定为 `pass`，也必须写出针对本题的具体核验事实与精确到 `path:start-end` 的真实证据引用；
    - 对 `blast_radius_ledger.items` 中的每一处旧字面量残留命中逐行核实：若在修改模式下属漏改，先回去修代码并重跑 `prepare`；若在只读冷启动审计模式下坐实漏改，填 `confirmed_defect`（保持 `inspection_complete: true` 并自动阻断 `upload_ready`）；若属历史原件留档或合理保留，填 `historical_frozen` / `intentional_active` 与具体依据。
+   - **登记填卷模型与强审（`v4.6.2`）**：把本次填卷的模型名写入 `worksheet.filler_model`；若预检出现 `static_056 / task_contract` 的契约披露类 `P1`，必须另起一个**更强模型**做第二轮独立审阅，把其模型名写入 `worksheet.strong_review.reviewer`，并将它复核过的项索引按顺序写入 `reviewed_findings`（`[0, 1, ...]`，覆盖全部此类项）。同一模型自审不计。
 
 3. **Step 3 · 可信程序验卷并编译 `<task>_local_preqa_<ver>_<ts>.zip` 报告包（`finalize`）**：
    ```bash
@@ -92,5 +94,5 @@ description: 面向未提交 AutoResearch/Harbor 题包的交付前深度质检�
 
 ## 权威参考索引
 - `references/adversarial-prompts.md`：L2 四模块闭环对抗审查协议、反幻觉纪律与双轨输出 Schema
-- `references/policy-056-and-rev689.md`：静态 `0.5.6-current.1` +《返修指引 rev 689》红线与双轨避坑指南
+- `references/policy-056-and-rev689.md`：静态 `0.5.6-current.2` +《返修指引 rev 819》红线与双轨避坑指南
 - `references/field-pitfalls-catalog.md`：真实质检报告提炼的通用高频缺陷字典

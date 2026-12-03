@@ -1,4 +1,6 @@
-# 平台最新政策语义对齐速查手册（静态 `0.5.6-current.2` + 官方平台专项 `B-C01~B-S03` + 《返修指引 rev 727》 + ICM）
+# 平台最新政策语义对齐速查手册（静态 `0.5.6-current.2` + 官方平台专项 `B-C01~B-S03` + 《返修指引 rev 819》 + ICM）
+
+> **文件名说明**：本文件名为历史遗留（`rev689`），内容已全量对齐现行《返修指引 **rev 819**》与 `0.5.6-current.2`。为不破坏外部引用未改名；阅读时以正文版本号为准。
 
 > **分级总原则**：
 > - **`P0`（硬阻断）**：平台解析/内核/安全/官方 L0 100% 必然拒收或必崩的确定性违规；
@@ -22,14 +24,14 @@
 
 ---
 
-## 二、内场构建与终检（《返修指引 rev 727》+ 原生 Harbor `TaskConfig` + ICM）精确分级表
+## 二、内场构建与终检（《返修指引 rev 819》+ 原生 Harbor `TaskConfig` + ICM）精确分级表
 
 ### A. 确定必死项（`P0` 硬阻断）
 1. **唯一 `task.toml` 与原生 Harbor `[task].name`（`B-C01` / Case 7）**：全包只允许唯一一份 `workspace/harbor_task/task.toml`；若包含 `[task]` 表，**必须**提供 `<org>/<name>` 格式的 `name` 字段（缺失 `name` 会在 `prepare` 阶段直接报 `task.name Field required` 阻断构建）。
 2. **禁 `docker_image`（`B-C02` / 构建 #8）**：专家源包 `task.toml` 严禁配置 `docker_image`（内网访问 `registry-1.docker.io` 返回 `Network is unreachable`）。
 3. **禁 `snapshot.ubuntu.com`（构建 #4）**：明文禁止 Ubuntu 时间戳快照源。
 4. **固定 `linux/amd64`（ICM）**：严禁显式声明 `linux/arm64` 等非 x86_64 目标平台。
-5. **内场沙箱内核实测红线（《返修指引 rev 727》执行 #1 探针表：CPU `5.10.135+` / H20 `5.15.152.bsk.10-amd64`）**：
+5. **内场沙箱内核实测红线（《返修指引 rev 819》执行 #1 探针表：CPU `5.10.135+` / H20 `5.15.152.bsk.10-amd64`）**：
    - 无 `ENOSYS(38)`/`audit_only` 回退的真实 Landlock 系统调用（CPU 与 H20 均返回 `ENOSYS`）；
    - 不先建 `user namespace` 直接建 `mount/pid/net/ipc/uts/cgroup/time` 命名空间（CPU 与 H20 均返回 `EPERM`）；
    - **新挂载 `/proc`（含 `unshare --mount-proc`、`bwrap --proc /proc`、`mount -t proc`）**：**H20 沙箱实测在挂载 `/proc` 时被拒绝**！必须使用**不挂载新 `/proc`** 的 `bubblewrap` 或两步法 `unshare(CLONE_NEWUSER)` -> 写 `setgroups/uid_map/gid_map` -> `unshare(CLONE_NEWNS)` + 私有 `tmpfs` + `bind mount` + 只读 `remount`（写入被 `EROFS` 拒绝）；
@@ -46,12 +48,12 @@
 3. **BuildKit `--mount=type=secret`（构建 #6 + Case 1 + ICM）**：未提前向平台申报注入通道必报 `not found`，建议评估合理性或转离线依赖。
 4. **构建上下文单文件 `> 5 GiB` / 总量 `20~50 GiB`（构建 #1）**：镜像单层 Layer 上限 5G，确实无法压缩须向平台说明原因。
 5. **非 `/workspace` 沙箱只读风险（执行 #5）**：原文明文指出沙箱内非 `/workspace` 目录（含 `/dev`、`/root`、`/opt`、**`/tmp`**）均可能只读，运行时临时文件与输出应优先落 `/workspace` 内（或带可写回退）。
-6. **`gpu_types` 缺失 `H20`（执行 #2）**：《返修指引 rev 727》建议不写 `gpu_types`，若必须写（或静态 `0.5.6-current.2` 有实际卡核验）则写 `gpu_types = ["H20", "<实际使用卡型>"]`；不含 `H20` 报 `P1`。
+6. **`gpu_types` 缺失 `H20`（执行 #2）**：《返修指引 rev 819》建议不写 `gpu_types`，若必须写（或静态 `0.5.6-current.2` 有实际卡核验）则写 `gpu_types = ["H20", "<实际使用卡型>"]`；不含 `H20` 报 `P1`。
 7. **其他 `P1` 预警**：`[task].name` 缺少 `<org>/` 斜杠命名空间、单次合并 `unshare(CLONE_NEWUSER|CLONE_NEWNS)` 未分两步写 `uid_map`、中高等 `RLIMIT_NPROC` 配通用共享 UID、`snapshot.debian.org` 偶发波动、构建期 `nvidia-smi`/`torch.cuda` 探测、CPU 阶段（`gpus=0`）显式写核数内存、1h 固定长 `sleep >= 60s`（执行 #7）、题面残留作者侧 `3σ` 校准说明、`chmod 777`、`curl|sh`、`trusted=yes`/关签名绕过（B-P02）、清华/阿里等非官方镜像源（B-C03）。
 
 ---
 
 ## 三、常见「双标张力区」避坑指南
-- **`gpu_types` 填法统一方案**：当正式 B/R `result.json` 记录了实际 GPU（如 `RTX 4080 SUPER`）时，统一填 `gpu_types = ["H20", "<专家实际GPU>"]`，**同时满足** `0.5.6-current.2` 静态契约与《返修指引 rev 727》执行 #2！
+- **`gpu_types` 填法统一方案**：当正式 B/R `result.json` 记录了实际 GPU（如 `RTX 4080 SUPER`）时，统一填 `gpu_types = ["H20", "<专家实际GPU>"]`，**同时满足** `0.5.6-current.2` 静态契约与《返修指引 rev 819》执行 #2！
 - **磁盘容量声明 vs 旧版 `check_package`**：`0.5.6` 静态 `QA15` 要求明确 Work/Judge 磁盘需求，建议在 `instruction.md` 与 `task.toml` 同时写清磁盘容量预算。
 - **多键 `reward.json`**：静态允许含辅助诊断键的 JSON，动态终检执行 #4 要求严格单键值 `{"reward": v}`；统一写成单键值 `reward.json` + 独立 `reward_detail.json`（先写 detail 后原子写 reward）。

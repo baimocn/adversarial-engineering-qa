@@ -3,7 +3,7 @@
 面向未提交 AutoResearch / Harbor 论文评测题包的**交付前深度质检、强制底稿验卷与本地预检报告包 Skill**。以官方原装质检脚本为 `L0` 底座，外置五大通用硬闸门（`L1`，严格拆分 `0.5.6-current.2` 静态验收与《返修指引 rev 819》/ 原生 Harbor `TaskConfig` /《ICM 兼容性说明》内场终检双轨，并坚持 **「100% 确定性通用不变量判 P0，跨题启发式正则降级 P1 交由 L2 语义核实，零题包目录硬编码」**），内嵌映射官方工程六组 + 合同六组的 **L2 四模块闭环对抗精审协议**、**`local_preqa_pack.py` 出卷 → 填卷 → 程序验卷 → 哈希绑定凭条闭环**、单包自愈收敛 Loop 与多题包分域并行 Workflows。
 
 > [!IMPORTANT]
-> **v4.5 核心变化**：严禁模型仅凭自由文本“没问题”放行题包。必须经 `local_preqa_pack.py prepare` 生成空白考卷 → 模型逐项填满 `preqa_worksheet.json`（6 工程组 + 6 合同组 + 4 项 `0.5.6-current.2` 增量 + 6 项 `rev 727` 终检 + 41 核心项，每项必须给出精确到 `path:start-end` 的真实证据）→ `finalize` 由可信程序验卷并编译与官方严格区分命名的 `<task>_local_preqa_<ver>_<ts>.zip`；只有 `upload_ready == true` 的哈希绑定凭条才能解锁姊妹仓库 `autoresearch-loop` 的真实上传。
+> **v4.5 核心变化**：严禁模型仅凭自由文本“没问题”放行题包。必须经 `local_preqa_pack.py prepare` 生成空白考卷 → 模型逐项填满 `preqa_worksheet.json`（6 工程组 + 6 合同组 + 6 项 `0.5.6-current.2` 增量 + 6 项 `rev 819` 终检 + 41 核心项，每项必须给出精确到 `path:start-end` 的真实证据）→ `finalize` 由可信程序验卷并编译与官方严格区分命名的 `<task>_local_preqa_<ver>_<ts>.zip`；只有 `upload_ready == true` 的哈希绑定凭条才能解锁姊妹仓库 `autoresearch-loop` 的真实上传。
 
 > - 旧版 `v2.x ~ v3.3` 已归档至 `legacy/v3-archive` 分支。
 > - 已提交题包的飞书盯盘告警与四步最小面返修由姊妹仓库 [`autoresearch-loop`](https://github.com/baimocn/autoresearch-loop) 负责，并在其验证阶段自动联动调用本仓库硬闸门。
@@ -46,17 +46,19 @@
 | 4 组 `LIVE_PASS` 静态误阻断（`s056=FAIL`） | `1 / 4`（幻觉） | **`0 / 4`（`0.0%`）** | 全清误杀，且 `C38` 内场轨精准捕获 Linux 5.4 Landlock `P0` |
 | 39 组 `pi` 幻觉率 / 平均耗时 | `1 / 39` · `251.4s` | **`0 / 39` · `202.9s`** | **0 幻觉，提速 19.3%** |
 
+> 上表是 `v4.2 → v4.3.1` 的历史快照，口径为当时的人工去重根因审计。`v4.5` 起引入强制底稿验卷后，评测口径转为「真实终版包零误报 + 官方报告对照」：`v4.6.2` 下 0340-v42 / 0823-v57 / 2001-v66 / 2768-v34 四份线上终版包实测 **0 误报**，详见下方版本演进。
+
 ---
 
 ## 目录结构
 
-- `SKILL.md` — Skill 主控协议（v4.5 强制底稿验卷闭环、双轨架构、单包自检收敛 Loop、多包并行编排入口）
+- `SKILL.md` — Skill 主控协议（v4.6.2 披露源规则与强审门、强制底稿验卷闭环、双轨架构、单包自检收敛 Loop、多包并行编排入口）
 - `vendor/official/` — 零篡改内嵌官方三件套底座（`unified_qa_v0.5.0`、`package_precheck_v1.2.1`、`supplement_audit_v1.0.1`）
 - `gates/` — L0 官方对接 + G1–G5 五大通用确定性硬闸门与统一入口 `run_all_gates.py`
 - `scripts/` — **`local_preqa_pack.py`**：出卷（`prepare`，含返修波及半径对账单）/ 程序验卷并编译 zip（`finalize`）/ 哈希凭条核验（`verify-receipt`）
 - `workflows/` — Antigravity 原生 `multi_pkg_qa_workflow.py`（支持 `split_l2_modules=True` 四模块并审）、跨宿主 CLI 状态机 `qa_loopctl.py` 与 ZCode `multi_pkg_qa.dwf.ts`
 - `references/` — L2 四模块对抗审查协议 `adversarial-prompts.md`、双轨红线手册 `policy-056-and-rev689.md` 与实战踩坑字典 `field-pitfalls-catalog.md`
-- `tests/` — 合成未知领域与历史缺陷回归验证套件 `test_gates_regression.py`
+- `tests/` — 两套回归套件：`test_gates_regression.py`（13 例，闸门层未知领域泛化）+ `test_local_preqa_pack.py`（20 例，验卷器）。合计 **33 例**，运行 `python3 -m pytest tests/ -q`
 
 ---
 
@@ -112,6 +114,24 @@ run_workflow(
     },
 )
 ```
+
+---
+
+## 凭条字段与下游集成（`local_preqa_gate_receipt.json`）
+
+`finalize` 产出的凭条是下游 `autoresearch-loop` 上传门禁的唯一依据。**判断能否上传只看 `upload_ready`**，其余字段用于排障与审计：
+
+| 字段 | 含义 |
+| :--- | :--- |
+| `upload_ready` | **唯一放行开关**。`true` 才可解锁上传；由 `inspection_complete`、`blast_radius_unreviewed_count == 0`、双轨 `blocking == 0`、强审门满足四者共同决定 |
+| `static_056_decision` / `rollout_rev727_decision` | 双轨裁决（`PASS` / `WARN` / `FAIL`），互不污染 |
+| `static_056_blocking_count` / `rollout_rev727_blocking_count` | 双轨 `P0` 阻断项数 |
+| `disclosure_blocking_count` | `v4.6.2` 新增：披露源规则产出的 `P0` 数（未在 `instruction.md` 明文披露的聚合型硬门 + 公开 Dev 窄于正式 Verifier） |
+| `strong_review_gate` | `v4.6.2` 新增：`satisfied` / `blocked`。`blocked` 时 `upload_ready` 必为 `false` |
+| `strong_review_reason` | `blocked` 时的人读原因，说明缺少哪个第二审阅者登记 |
+| `bundle_tree_sha256` / `harbor_task_sha256` | 与候选包绑定的整包树 / harbor_task 哈希，`verify-receipt` 据此拒绝漂移包 |
+
+> `autoresearch-loop` 的 `publish_submission.py --preqa-zip` 只读取 `upload_ready` 与 `verify-receipt` 结果；新增字段对旧调用方向后兼容，无需改动。
 
 ---
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Adversarial Pre-QA Worksheet, Validator & Distinctly-Named ZIP Report Compiler (`local_preqa_pack.py`, v4.5.2).
+"""Local Adversarial Pre-QA Worksheet, Validator & Distinctly-Named ZIP Report Compiler (`local_preqa_pack.py`, v4.6.2).
 
 Why this exists
 ---------------
@@ -1868,7 +1868,7 @@ def verify_preqa_receipt(candidate: Path, preqa_zip: Path) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Local Adversarial Pre-QA Worksheet & Distinct ZIP Report Compiler (v4.5)")
+    ap = argparse.ArgumentParser(description="Local Adversarial Pre-QA Worksheet & Distinct ZIP Report Compiler (v4.6.2)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_prep = sub.add_parser("prepare", help="Prepare mandatory blank Pre-QA worksheet + L1 observations + blast-radius ledger")

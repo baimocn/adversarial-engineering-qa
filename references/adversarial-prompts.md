@@ -1,7 +1,7 @@
-# L2 四模块闭环深度语义对抗精审协议（v4.4 · 严格对齐官方 0.5.6-current.2 + 返修指引 rev 727）
+# L2 四模块闭环深度语义对抗精审协议（v4.4 · 严格对齐官方 0.5.6-current.2 + 返修指引 rev 819）
 
 > **核心原则（反过拟合 & 反幻觉 & 双轨分离）**：
-> 1. **双轨分离不混判**：优先聚焦轨道一 **`static_056`**（官方 `0.5.6-current.2` L0 + 3 项项目必需：`G01/G03/B-C03·C04`）；轨道二 **`rollout_rev689`**（对齐《返修指引 rev 727》与原生 Harbor `TaskConfig`：`[task].name`、H20 禁新挂 `/proc`、两步 `unshare`、共享内核 `RLIMIT_NPROC + 通用 UID + BLAS 线程` `EAGAIN`、Landlock `ENOSYS`、`CUDA != 12.2`、纯 CPU 锁核、题面 `3σ`、`reward.json` 多键等内场构建/运行预警）单独归档，**绝不让 `rollout_rev689` 预警项占用主审查轮数或混淆 `static_056_decision`**。
+> 1. **双轨分离不混判**：优先聚焦轨道一 **`static_056`**（官方 `0.5.6-current.2` L0 + 3 项项目必需：`G01/G03/B-C03·C04`）；轨道二 **`rollout_rev689`**（对齐《返修指引 rev 819》与原生 Harbor `TaskConfig`：`[task].name`、H20 禁新挂 `/proc`、两步 `unshare`、共享内核 `RLIMIT_NPROC + 通用 UID + BLAS 线程` `EAGAIN`、Landlock `ENOSYS`、`CUDA != 12.2`、纯 CPU 锁核、题面 `3σ`、`reward.json` 多键等内场构建/运行预警）单独归档，**绝不让 `rollout_rev689` 预警项占用主审查轮数或混淆 `static_056_decision`**。
 > 2. **强制反证防幻觉铁律**：
 >    - 凡准备上报「题面/Starter 未披露 X」的缺陷，**必须先对 `instruction.md` 与 `environment/starter/` 执行字面检索（`grep`）确认 0 命中**，严禁仅凭速读印象臆断未披露；
 >    - 凡准备上报代码/库 API/依赖/权限缺陷，**必须核对实际代码行号、上下文及同目录 `requirements*.txt` / `Dockerfile` 原文**；
